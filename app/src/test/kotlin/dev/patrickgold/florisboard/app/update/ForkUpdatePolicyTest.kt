@@ -126,4 +126,77 @@ class ForkUpdatePolicyTest {
         assertIs<ForkUpdatePolicy.Decision.Offer>(higher)
         assertEquals(false, higher.skippedByUser)
     }
+
+    // --- stuck-build alarm ---------------------------------------------------------------------------
+
+    @Test
+    fun `version names compare numerically, not lexicographically`() {
+        assertEquals(true, ForkUpdatePolicy.compareVersionNames("6.10.0", "6.9.9") > 0)
+        assertEquals(true, ForkUpdatePolicy.compareVersionNames("v6.5.1", "6.5.1") == 0)
+        assertEquals(true, ForkUpdatePolicy.compareVersionNames("6.5.1", "6.5.2") < 0)
+    }
+
+    private fun upstream(versionName: String, publishedAtMs: Long) =
+        ForkUpdatePolicy.UpstreamRelease(versionName = versionName, publishedAtMs = publishedAtMs)
+
+    @Test
+    fun `upstream newer than the fork for a full interval is stuck`() {
+        assertEquals(
+            true,
+            ForkUpdatePolicy.isUpstreamStuck(
+                nowMs = now,
+                upstream = upstream("6.6.0", publishedAtMs = now - interval),
+                forkLatestVersionName = "6.5.1",
+                forkLatestPublishedAtMs = now - 2 * interval,
+            ),
+        )
+    }
+
+    @Test
+    fun `inside the grace interval a missing fork build is not yet stuck`() {
+        assertEquals(
+            false,
+            ForkUpdatePolicy.isUpstreamStuck(
+                nowMs = now,
+                upstream = upstream("6.6.0", publishedAtMs = now - interval + 1),
+                forkLatestVersionName = "6.5.1",
+                forkLatestPublishedAtMs = now - 2 * interval,
+            ),
+        )
+    }
+
+    @Test
+    fun `a fork build of the upstream version clears the alarm`() {
+        assertEquals(
+            false,
+            ForkUpdatePolicy.isUpstreamStuck(
+                nowMs = now,
+                upstream = upstream("6.6.0", publishedAtMs = now - 2 * interval),
+                forkLatestVersionName = "6.6.0",
+                forkLatestPublishedAtMs = now - interval,
+            ),
+        )
+    }
+
+    @Test
+    fun `no upstream release or no fork release at all do not misfire`() {
+        assertEquals(
+            false,
+            ForkUpdatePolicy.isUpstreamStuck(
+                nowMs = now,
+                upstream = null,
+                forkLatestVersionName = null,
+                forkLatestPublishedAtMs = 0L,
+            ),
+        )
+        assertEquals(
+            true,
+            ForkUpdatePolicy.isUpstreamStuck(
+                nowMs = now,
+                upstream = upstream("6.6.0", publishedAtMs = now - 2 * interval),
+                forkLatestVersionName = null,
+                forkLatestPublishedAtMs = 0L,
+            ),
+        )
+    }
 }

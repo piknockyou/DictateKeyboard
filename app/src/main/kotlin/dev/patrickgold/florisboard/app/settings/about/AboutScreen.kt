@@ -159,6 +159,11 @@ fun AboutScreen() = FlorisScreen {
                     forkUpdateScope.launch {
                         when (val result = ForkUpdateChecker.check(context, force = true)) {
                             is ForkUpdateChecker.CheckResult.Offer -> forkUpdateOffer = result
+                            is ForkUpdateChecker.CheckResult.Stuck ->
+                                forkUpdateSummary = context.stringRes(
+                                    R.string.fork_update__summary_stuck,
+                                    "version" to result.upstreamVersionName,
+                                )
                             ForkUpdateChecker.CheckResult.UpToDate ->
                                 forkUpdateSummary = context.stringRes(R.string.fork_update__summary_up_to_date)
                             else ->

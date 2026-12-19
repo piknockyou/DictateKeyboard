@@ -31,6 +31,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.IOException
+import java.time.Instant
 import java.util.concurrent.TimeUnit
 
 /**
@@ -53,6 +54,12 @@ object ForkUpdatePolicy {
         val versionCode: Int,
         val apkUrl: String,
         val releaseName: String,
+        val publishedAtMs: Long = 0L,
+    )
+
+    data class UpstreamRelease(
+        val versionName: String,
+        val publishedAtMs: Long,
     )
 
     sealed interface Decision {
@@ -90,12 +97,55 @@ object ForkUpdatePolicy {
             skippedByUser = skippedVersionCode == latest.versionCode,
         )
     }
+
+    /** Numeric dotted comparison, so 6.10.0 sorts after 6.9.0; leading `v` is ignored. */
+    fun compareVersionNames(a: String, b: String): Int {
+        fun parts(version: String): List<Int> = version.trim().removePrefix("v")
+            .substringBefore("-").substringBefore("+")
+            .split(".")
+            .map { segment -> segment.takeWhile { it.isDigit() }.toIntOrNull() ?: 0 }
+        val left = parts(a)
+        val right = parts(b)
+        for (index in 0 until maxOf(left.size, right.size)) {
+            val diff = (left.getOrElse(index) { 0 } - right.getOrElse(index) { 0 })
+            if (diff != 0) {
+                return diff
+            }
+        }
+        return 0
+    }
+
+    /**
+     * A stuck build: upstream has published a newer version, at least one full gate interval
+     * ago, and the newest fork Release still predates that upstream release — the automatic
+     * merge/build therefore almost certainly failed, instead of merely not having run yet.
+     */
+    fun isUpstreamStuck(
+        nowMs: Long,
+        upstream: UpstreamRelease?,
+        forkLatestVersionName: String?,
+        forkLatestPublishedAtMs: Long,
+    ): Boolean {
+        if (upstream == null || upstream.publishedAtMs <= 0L) {
+            return false
+        }
+        if (nowMs - upstream.publishedAtMs < CHECK_INTERVAL_MS) {
+            return false
+        }
+        if (forkLatestVersionName != null &&
+            compareVersionNames(upstream.versionName, forkLatestVersionName) <= 0
+        ) {
+            return false
+        }
+        return forkLatestPublishedAtMs < upstream.publishedAtMs
+    }
 }
 
 @Serializable
 private data class GhRelease(
     val tag_name: String,
     val name: String? = null,
+    val published_at: String? = null,
     val assets: List<GhAsset> = emptyList(),
 )
 
@@ -113,6 +163,8 @@ object ForkUpdateChecker {
     private const val KEY_DOWNLOADED_VERSION_CODE = "downloaded_version_code"
     private const val LATEST_RELEASE_URL =
         "https://api.github.com/repos/piknockyou/DictateKeyboard/releases/latest"
+    private const val UPSTREAM_LATEST_RELEASE_URL =
+        "https://api.github.com/repos/DevEmperor/DictateKeyboard/releases/latest"
     private const val USER_AGENT = "DictateKeyboard-ForkUpdater"
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -130,6 +182,7 @@ object ForkUpdateChecker {
             val release: ForkUpdatePolicy.LatestForkRelease,
             val skippedByUser: Boolean,
         ) : CheckResult
+        data class Stuck(val upstreamVersionName: String) : CheckResult
         data class Failed(val message: String?) : CheckResult
     }
 
@@ -141,6 +194,9 @@ object ForkUpdateChecker {
             .putInt(KEY_SKIPPED_VERSION_CODE, versionCode)
             .apply()
     }
+
+    private fun parsePublishedAtMs(value: String?): Long =
+        value?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrDefault(0L) } ?: 0L
 
     private suspend fun fetchLatest(): ForkUpdatePolicy.LatestForkRelease? = withContext(Dispatchers.IO) {
         val request = Request.Builder()
@@ -166,6 +222,7 @@ object ForkUpdateChecker {
                 versionCode = versionCode,
                 apkUrl = asset.browser_download_url,
                 releaseName = release.name ?: release.tag_name,
+                publishedAtMs = parsePublishedAtMs(release.published_at),
             )
         }
     }
@@ -185,26 +242,70 @@ object ForkUpdateChecker {
         } catch (e: Exception) {
             return CheckResult.Failed(e.message)
         }
-        // Only a completed check stamps the time; a failure leaves the next open free to retry.
-        stored.edit().putLong(KEY_LAST_CHECK_MS, nowMs).apply()
-        return when (
-            val decision = ForkUpdatePolicy.decide(
-                nowMs = nowMs,
-                installedVersionCode = BuildConfig.VERSION_CODE,
-                lastCheckMs = lastCheckMs,
-                skippedVersionCode = skippedVersionCode,
-                latest = latest,
-                force = force,
-            )
-        ) {
-            ForkUpdatePolicy.Decision.NotDue -> CheckResult.NotDue
-            ForkUpdatePolicy.Decision.UpToDate -> CheckResult.UpToDate
-            is ForkUpdatePolicy.Decision.Offer -> CheckResult.Offer(
+        val decision = ForkUpdatePolicy.decide(
+            nowMs = nowMs,
+            installedVersionCode = BuildConfig.VERSION_CODE,
+            lastCheckMs = lastCheckMs,
+            skippedVersionCode = skippedVersionCode,
+            latest = latest,
+            force = force,
+        )
+        if (decision is ForkUpdatePolicy.Decision.Offer) {
+            stored.edit().putLong(KEY_LAST_CHECK_MS, nowMs).apply()
+            return CheckResult.Offer(
                 release = decision.release,
                 skippedByUser = decision.skippedByUser,
             )
         }
+        if (decision is ForkUpdatePolicy.Decision.NotDue) {
+            return CheckResult.NotDue
+        }
+        // Nothing to offer: before calling it "up to date", ask whether upstream has already
+        // moved on without a fork build following — the stuck-build alarm.
+        val upstream = try {
+            fetchUpstreamLatest()
+        } catch (e: Exception) {
+            return CheckResult.Failed(e.message)
+        }
+        // Only a completed check stamps the time; a failure leaves the next open free to retry.
+        stored.edit().putLong(KEY_LAST_CHECK_MS, nowMs).apply()
+        return if (
+            ForkUpdatePolicy.isUpstreamStuck(
+                nowMs = nowMs,
+                upstream = upstream,
+                forkLatestVersionName = latest?.versionName,
+                forkLatestPublishedAtMs = latest?.publishedAtMs ?: 0L,
+            )
+        ) {
+            // isUpstreamStuck returned true only for a non-null upstream release.
+            CheckResult.Stuck(upstreamVersionName = upstream?.versionName.orEmpty())
+        } else {
+            CheckResult.UpToDate
+        }
     }
+
+    private suspend fun fetchUpstreamLatest(): ForkUpdatePolicy.UpstreamRelease? =
+        withContext(Dispatchers.IO) {
+            val request = Request.Builder()
+                .url(UPSTREAM_LATEST_RELEASE_URL)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", USER_AGENT)
+                .build()
+            client.newCall(request).execute().use { response ->
+                if (response.code == 404) {
+                    return@withContext null
+                }
+                if (!response.isSuccessful) {
+                    throw IOException("HTTP ${response.code}")
+                }
+                val body = response.body?.string() ?: throw IOException("Empty response")
+                val release = json.decodeFromString<GhRelease>(body)
+                ForkUpdatePolicy.UpstreamRelease(
+                    versionName = release.tag_name.removePrefix("v"),
+                    publishedAtMs = parsePublishedAtMs(release.published_at),
+                )
+            }
+        }
 
     fun hasInstallPermission(context: Context): Boolean =
         context.packageManager.canRequestPackageInstalls()
