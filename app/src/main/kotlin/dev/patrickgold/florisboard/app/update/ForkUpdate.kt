@@ -1,0 +1,252 @@
+/*
+ * Copyright (C) 2021-2025 The FlorisBoard Contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing:
+ * software distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package dev.patrickgold.florisboard.app.update
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.core.content.FileProvider
+import dev.patrickgold.florisboard.BuildConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.Json
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+/**
+ * Fork-local self-update: the fork publishes signed release APKs as GitHub Releases and this
+ * code offers them in-app. Upstream cannot take this (Google Play forbids the install
+ * permission for an app whose core job is not installing packages), so it lives only here.
+ *
+ * The gate is a stored timestamp, not a counter: a successful check stamps the time, automatic
+ * checks are due only once that stamp is at least [ForkUpdatePolicy.CHECK_INTERVAL_MS] old, and
+ * a long absence therefore triggers exactly one check, never a catch-up burst. A version the
+ * user declined is stored by build number and never offered automatically again; the next
+ * higher build has a different number and is offered normally.
+ */
+object ForkUpdatePolicy {
+
+    const val CHECK_INTERVAL_MS: Long = 172_800_000L // 48 hours
+
+    data class LatestForkRelease(
+        val versionName: String,
+        val versionCode: Int,
+        val apkUrl: String,
+        val releaseName: String,
+    )
+
+    sealed interface Decision {
+        data object NotDue : Decision
+        data object UpToDate : Decision
+        data class Offer(val release: LatestForkRelease, val skippedByUser: Boolean) : Decision
+    }
+
+    private val FORK_TAG_REGEX = Regex("""fork-v(.+)-(\d+)""")
+
+    /** Parses a fork release tag (`fork-v6.5.1-1440010850`) into display name and build number. */
+    fun parseForkTag(tag: String): Pair<String, Int>? {
+        val match = FORK_TAG_REGEX.matchEntire(tag) ?: return null
+        val versionCode = match.groupValues[2].toIntOrNull() ?: return null
+        return match.groupValues[1] to versionCode
+    }
+
+    fun decide(
+        nowMs: Long,
+        installedVersionCode: Int,
+        lastCheckMs: Long,
+        skippedVersionCode: Int,
+        latest: LatestForkRelease?,
+        force: Boolean,
+    ): Decision {
+        if (latest == null || latest.versionCode <= installedVersionCode) {
+            return Decision.UpToDate
+        }
+        val due = force || lastCheckMs <= 0L || nowMs - lastCheckMs >= CHECK_INTERVAL_MS
+        if (!due) {
+            return Decision.NotDue
+        }
+        return Decision.Offer(
+            release = latest,
+            skippedByUser = skippedVersionCode == latest.versionCode,
+        )
+    }
+}
+
+@Serializable
+private data class GhRelease(
+    val tag_name: String,
+    val name: String? = null,
+    val assets: List<GhAsset> = emptyList(),
+)
+
+@Serializable
+private data class GhAsset(
+    val name: String,
+    val browser_download_url: String,
+)
+
+object ForkUpdateChecker {
+
+    private const val PREFS_NAME = "fork_update"
+    private const val KEY_LAST_CHECK_MS = "last_check_ms"
+    private const val KEY_SKIPPED_VERSION_CODE = "skipped_version_code"
+    private const val LATEST_RELEASE_URL =
+        "https://api.github.com/repos/piknockyou/DictateKeyboard/releases/latest"
+    private const val USER_AGENT = "DictateKeyboard-ForkUpdater"
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private val client: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    sealed interface CheckResult {
+        data object NotDue : CheckResult
+        data object UpToDate : CheckResult
+        data class Offer(
+            val release: ForkUpdatePolicy.LatestForkRelease,
+            val skippedByUser: Boolean,
+        ) : CheckResult
+        data class Failed(val message: String?) : CheckResult
+    }
+
+    enum class InstallOutcome { INSTALLER_OPENED, PERMISSION_NEEDED }
+
+    private fun prefs(context: Context) =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun markSkipped(context: Context, versionCode: Int) {
+        prefs(context).edit()
+            .putInt(KEY_SKIPPED_VERSION_CODE, versionCode)
+            .apply()
+    }
+
+    private suspend fun fetchLatest(): ForkUpdatePolicy.LatestForkRelease? = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url(LATEST_RELEASE_URL)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", USER_AGENT)
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (response.code == 404) {
+                return@withContext null
+            }
+            if (!response.isSuccessful) {
+                throw IOException("HTTP ${response.code}")
+            }
+            val body = response.body?.string() ?: throw IOException("Empty response")
+            val release = json.decodeFromString<GhRelease>(body)
+            val (versionName, versionCode) = ForkUpdatePolicy.parseForkTag(release.tag_name)
+                ?: throw IOException("Unrecognized release tag: ${release.tag_name}")
+            val asset = release.assets.firstOrNull { it.name.endsWith(".apk") }
+                ?: throw IOException("Release has no APK asset")
+            ForkUpdatePolicy.LatestForkRelease(
+                versionName = versionName,
+                versionCode = versionCode,
+                apkUrl = asset.browser_download_url,
+                releaseName = release.name ?: release.tag_name,
+            )
+        }
+    }
+
+    suspend fun check(context: Context, force: Boolean): CheckResult {
+        val nowMs = System.currentTimeMillis()
+        val stored = prefs(context)
+        val lastCheckMs = stored.getLong(KEY_LAST_CHECK_MS, 0L)
+        val skippedVersionCode = stored.getInt(KEY_SKIPPED_VERSION_CODE, 0)
+        // The throttle applies before any network traffic: inside the interval an automatic
+        // check is free, and only a due (or forced) check touches the network at all.
+        if (!force && lastCheckMs > 0L && nowMs - lastCheckMs < ForkUpdatePolicy.CHECK_INTERVAL_MS) {
+            return CheckResult.NotDue
+        }
+        val latest = try {
+            fetchLatest()
+        } catch (e: Exception) {
+            return CheckResult.Failed(e.message)
+        }
+        // Only a completed check stamps the time; a failure leaves the next open free to retry.
+        stored.edit().putLong(KEY_LAST_CHECK_MS, nowMs).apply()
+        return when (
+            val decision = ForkUpdatePolicy.decide(
+                nowMs = nowMs,
+                installedVersionCode = BuildConfig.VERSION_CODE,
+                lastCheckMs = lastCheckMs,
+                skippedVersionCode = skippedVersionCode,
+                latest = latest,
+                force = force,
+            )
+        ) {
+            ForkUpdatePolicy.Decision.NotDue -> CheckResult.NotDue
+            ForkUpdatePolicy.Decision.UpToDate -> CheckResult.UpToDate
+            is ForkUpdatePolicy.Decision.Offer -> CheckResult.Offer(
+                release = decision.release,
+                skippedByUser = decision.skippedByUser,
+            )
+        }
+    }
+
+    suspend fun downloadAndInstall(
+        context: Context,
+        release: ForkUpdatePolicy.LatestForkRelease,
+    ): InstallOutcome = withContext(Dispatchers.IO) {
+        val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val apkFile = File(updatesDir, "dictate-update.apk")
+        val request = Request.Builder()
+            .url(release.apkUrl)
+            .header("User-Agent", USER_AGENT)
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IOException("Download failed: HTTP ${response.code}")
+            }
+            val body = response.body ?: throw IOException("Empty download")
+            body.byteStream().use { input ->
+                apkFile.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+        withContext(Dispatchers.Main) { installDownloadedApk(context, apkFile) }
+    }
+
+    private fun installDownloadedApk(context: Context, apkFile: File): InstallOutcome {
+        if (!context.packageManager.canRequestPackageInstalls()) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}"),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            return InstallOutcome.PERMISSION_NEEDED
+        }
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.provider.file",
+            apkFile,
+        )
+        val intent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, "application/vnd.android.package-archive")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+        return InstallOutcome.INSTALLER_OPENED
+    }
+}

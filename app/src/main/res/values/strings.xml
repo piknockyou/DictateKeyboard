@@ -906,6 +906,18 @@
     <string name="about__version__title" comment="Preference title">Version</string>
     <string name="about__version_copied__title" comment="Title of the toast for copying the version string">Version copied to clipboard</string>
     <string name="about__version_copied__error" comment="Title of the error toast for copying the version string">Something went wrong: {error_message}</string>
+    <string name="fork_update__title" comment="Title of the fork-build update dialog">Update available</string>
+    <string name="fork_update__dialog_message" comment="Message of the fork-build update dialog; {version} is the new version name">Dictate {version} is available. Install it now?</string>
+    <string name="fork_update__action_update" comment="Button that downloads and installs the offered fork build">Update</string>
+    <string name="fork_update__action_later" comment="Button that postpones the offered fork build">Later</string>
+    <string name="fork_update__action_skip_version" comment="Button that never offers this exact fork build again">Don’t ask for this version</string>
+    <string name="fork_update__downloading" comment="Dialog text while the fork APK downloads">Downloading…</string>
+    <string name="fork_update__check__title" comment="Preference title for manually checking for a fork-build update">Check for updates</string>
+    <string name="fork_update__summary_idle" comment="Preference summary before any manual fork-update check">Look for a newer build from this fork</string>
+    <string name="fork_update__summary_checking" comment="Preference summary while a manual fork-update check runs">Checking…</string>
+    <string name="fork_update__summary_up_to_date" comment="Preference summary after a manual check found nothing newer">You’re up to date</string>
+    <string name="fork_update__summary_failed" comment="Preference summary after a manual fork-update check failed">Check failed — tap to try again</string>
+    <string name="fork_update__summary_permission" comment="Preference summary after the app had to send the user to the system install-permission setting">Allow installs for Dictate in system settings, then tap Check for updates again</string>
     <string name="about__whats_new__title" comment="Section/search label for the What\'s new tours">What’s new</string>
     <string name="about__whats_new__versioned" comment="Preference title reopening a specific version\'s tour; {version} e.g. 5.1">What’s new in {version}</string>
     <string name="about__whats_new__summary" comment="Preference summary">Take the feature tour again</string>

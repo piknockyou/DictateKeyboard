@@ -48,6 +48,7 @@ import dev.patrickgold.florisboard.R
 import dev.patrickgold.florisboard.app.apptheme.FlorisAppTheme
 import dev.patrickgold.florisboard.app.ext.ExtensionImportScreenType
 import dev.patrickgold.florisboard.app.setup.NotificationPermissionState
+import dev.patrickgold.florisboard.app.update.ForkUpdateHost
 import dev.patrickgold.florisboard.appContext
 import dev.patrickgold.florisboard.cacheManager
 import dev.patrickgold.florisboard.lib.FlorisLocale
@@ -244,6 +245,9 @@ class FlorisAppActivity : ComponentActivity() {
                     }
                     // Always composed so Settings › About can re-open any tour; only auto-shows when queued.
                     WhatsNewTour(autoQueue = autoQueue)
+                    // Fork builds only: the throttled (48 h) self-update prompt. Composed only
+                    // once setup is complete, so it never competes with onboarding.
+                    ForkUpdateHost()
                 }
             }
         }

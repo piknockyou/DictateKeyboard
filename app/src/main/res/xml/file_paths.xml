@@ -19,4 +19,8 @@
     <cache-path
         name="sticker_converted"
         path="sticker-converted/"/>
+    <!-- Downloaded fork-update APK handed to the system installer. -->
+    <cache-path
+        name="fork_updates"
+        path="updates/"/>
 </paths>

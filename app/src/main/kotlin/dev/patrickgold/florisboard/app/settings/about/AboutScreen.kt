@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CallSplit
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Email
@@ -43,6 +44,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,12 +60,15 @@ import dev.patrickgold.florisboard.app.LocalNavController
 import dev.patrickgold.florisboard.app.Routes
 import dev.patrickgold.florisboard.app.WHATS_NEW_TOURS
 import dev.patrickgold.florisboard.app.WhatsNewTourState
+import dev.patrickgold.florisboard.app.update.ForkUpdateChecker
+import dev.patrickgold.florisboard.app.update.ForkUpdateDialog
 import dev.patrickgold.florisboard.clipboardManager
 import dev.patrickgold.florisboard.lib.compose.FlorisScreen
 import dev.patrickgold.florisboard.lib.util.launchUrl
 import dev.patrickgold.jetpref.datastore.ui.Preference
 import org.florisboard.lib.android.stringRes
 import org.florisboard.lib.compose.FlorisCanvasIcon
+import kotlinx.coroutines.launch
 import org.florisboard.lib.compose.stringRes
 
 @Composable
@@ -120,6 +125,61 @@ fun AboutScreen() = FlorisScreen {
                 }
             },
         )
+        // Fork builds only: manual check ignores the 48-hour automatic gate, and a user who
+        // explicitly asks is shown even a version they previously chose not to be asked about.
+        var forkUpdateSummary by remember { mutableStateOf("") }
+        var forkUpdateOffer by remember { mutableStateOf<ForkUpdateChecker.CheckResult.Offer?>(null) }
+        var forkUpdateBusy by remember { mutableStateOf(false) }
+        val forkUpdateScope = rememberCoroutineScope()
+        Preference(
+            icon = Icons.Default.Refresh,
+            modifier = Modifier.settingsSearchAnchor("fork_update__check__title"),
+            title = stringRes(R.string.fork_update__check__title),
+            summary = forkUpdateSummary.ifEmpty { stringRes(R.string.fork_update__summary_idle) },
+            onClick = {
+                if (!forkUpdateBusy) {
+                    forkUpdateBusy = true
+                    forkUpdateSummary = context.stringRes(R.string.fork_update__summary_checking)
+                    forkUpdateScope.launch {
+                        when (val result = ForkUpdateChecker.check(context, force = true)) {
+                            is ForkUpdateChecker.CheckResult.Offer -> forkUpdateOffer = result
+                            ForkUpdateChecker.CheckResult.UpToDate ->
+                                forkUpdateSummary = context.stringRes(R.string.fork_update__summary_up_to_date)
+                            else ->
+                                forkUpdateSummary = context.stringRes(R.string.fork_update__summary_failed)
+                        }
+                        forkUpdateBusy = false
+                    }
+                }
+            },
+        )
+        forkUpdateOffer?.let { current ->
+            ForkUpdateDialog(
+                release = current.release,
+                busy = forkUpdateBusy,
+                onUpdate = {
+                    forkUpdateBusy = true
+                    forkUpdateScope.launch {
+                        try {
+                            val outcome = ForkUpdateChecker.downloadAndInstall(context, current.release)
+                            if (outcome == ForkUpdateChecker.InstallOutcome.PERMISSION_NEEDED) {
+                                forkUpdateSummary =
+                                    context.stringRes(R.string.fork_update__summary_permission)
+                            }
+                        } catch (e: Exception) {
+                            forkUpdateSummary = context.stringRes(R.string.fork_update__summary_failed)
+                        }
+                        forkUpdateBusy = false
+                        forkUpdateOffer = null
+                    }
+                },
+                onLater = { forkUpdateOffer = null },
+                onSkip = {
+                    ForkUpdateChecker.markSkipped(context, current.release.versionCode)
+                    forkUpdateOffer = null
+                },
+            )
+        }
         // A single "What's new" entry that opens a small version picker, so users on any prior version can
         // re-view every release's tour without cluttering the list. (Auto-show on update still jumps
         // straight to the updated version — see WhatsNewTour / pendingTourVersions.)
