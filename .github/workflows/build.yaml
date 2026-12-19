@@ -144,7 +144,9 @@ jobs:
           } > keystore.properties
 
       - name: Run fork update-checker unit tests
-        run: ./gradlew :app:testReleaseUnitTest --tests "dev.patrickgold.florisboard.app.update.ForkUpdatePolicyTest" -PprojectVersionCode=${{ steps.version.outputs.version_code }} -PforkArm64Only=true --stacktrace
+        # Without -PforkArm64Only: with ABI splits on, AGP names unit-test tasks per split
+        # instead of testReleaseUnitTest. The policy under test is ABI-independent.
+        run: ./gradlew :app:testReleaseUnitTest --tests "dev.patrickgold.florisboard.app.update.ForkUpdatePolicyTest" -PprojectVersionCode=${{ steps.version.outputs.version_code }} --stacktrace
 
       - name: Build signed arm64 release APK
         run: ./gradlew :app:assembleRelease -PprojectVersionCode=${{ steps.version.outputs.version_code }} -PforkArm64Only=true --stacktrace
