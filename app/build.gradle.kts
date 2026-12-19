@@ -105,6 +105,20 @@ configure<ApplicationExtension> {
         }
     }
 
+    // Fork CI only (-PforkArm64Only): the fork publishes one signed APK for a single
+    // arm64 phone instead of a universal APK carrying every ABI's native libraries.
+    // Inert unless the property is passed, so upstream builds are unaffected.
+    if (project.hasProperty("forkArm64Only")) {
+        splits {
+            abi {
+                enable = true
+                reset()
+                include("arm64-v8a")
+                isUniversalApk = false
+            }
+        }
+    }
+
     buildFeatures {
         buildConfig = true
         compose = true

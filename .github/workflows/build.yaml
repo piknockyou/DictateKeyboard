@@ -1,21 +1,177 @@
 name: Build Dictate APK
-on: workflow_dispatch
+
+# Fork release automation:
+# - schedule (every 6 hours): ask upstream for its latest release tag and build only
+#   when that version is newer than the newest fork Release. A check run takes
+#   seconds and compiles nothing when nothing changed.
+# - workflow_dispatch: build a chosen upstream tag or branch now
+#   (empty target = latest upstream release).
+# A build merges the upstream target into this fork's branch, builds a signed
+# arm64-only release APK (signing key from Actions secrets, never committed),
+# and publishes it as a GitHub Release on this fork
+# (tag fork-v<versionName>-<forkVersionCode>, asset dictate-arm64-v8a.apk).
+# Scheduled workflows are disabled in a fork until enabled once in the Actions tab,
+# and a push made with GITHUB_TOKEN never triggers further workflow runs, so a
+# scheduled merge+build cannot loop: the next poll simply sees the version exists.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: "Upstream tag or branch to build (empty = latest upstream release)"
+        required: false
+        type: string
+      force:
+        description: "Build even if this version already has a fork Release"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 */6 * * *"
+
+permissions:
+  contents: write
+
 jobs:
+  decide:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.decide.outputs.should_build }}
+      target_ref: ${{ steps.decide.outputs.target_ref }}
+    steps:
+      - id: decide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          MANUAL_TARGET: ${{ inputs.target_ref }}
+          MANUAL_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ -n "${MANUAL_TARGET:-}" ]; then
+            TARGET="$MANUAL_TARGET"
+          else
+            TARGET="$(gh api repos/DevEmperor/DictateKeyboard/releases/latest --jq .tag_name)"
+          fi
+          echo "target_ref=$TARGET" >> "$GITHUB_OUTPUT"
+          SHOULD=true
+          if [ "$EVENT" = "schedule" ] || [ "${MANUAL_FORCE:-false}" != "true" ]; then
+            LATEST_FORK_TAG="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name 2>/dev/null || true)"
+            FORK_VERSION="${LATEST_FORK_TAG#fork-v}"
+            FORK_VERSION="${FORK_VERSION%-*}"
+            if [ "v$FORK_VERSION" = "$TARGET" ]; then
+              SHOULD=false
+            fi
+          fi
+          echo "should_build=$SHOULD" >> "$GITHUB_OUTPUT"
+          echo "target=$TARGET should_build=$SHOULD (event=$EVENT)"
+
   build:
+    needs: decide
+    if: needs.decide.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: DevEmperor/DictateKeyboard
-          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream target into this branch
+        env:
+          TARGET_REF: ${{ needs.decide.outputs.target_ref }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/DevEmperor/DictateKeyboard.git
+          git fetch --tags upstream
+          case "$TARGET_REF" in
+            v*) MERGE_REF="refs/tags/$TARGET_REF" ;;
+            *) MERGE_REF="upstream/$TARGET_REF" ;;
+          esac
+          if ! git merge --no-edit "$MERGE_REF"; then
+            git merge --abort || true
+            echo "::error::Merging $TARGET_REF into this fork branch conflicted; nothing was pushed. Resolve the conflict in the fork, then re-run."
+            exit 1
+          fi
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+      - name: Compute fork version
+        id: version
+        run: |
+          set -euo pipefail
+          UP_NAME="$(sed -n 's/^projectVersionName=//p' gradle.properties | tr -d '\r')"
+          UP_CODE="$(sed -n 's/^projectVersionCode=//p' gradle.properties | tr -d '\r')"
+          COUNT="$(git rev-list --count HEAD)"
+          FORK_CODE=$(( UP_CODE * 10000000 + COUNT * 100 + GITHUB_RUN_NUMBER ))
+          echo "version_name=$UP_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$FORK_CODE" >> "$GITHUB_OUTPUT"
+          echo "upstream $UP_NAME ($UP_CODE), commits=$COUNT, run=$GITHUB_RUN_NUMBER -> fork versionCode $FORK_CODE"
+
       - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '21' }
+        with:
+          distribution: temurin
+          java-version: '21'
+
       - uses: android-actions/setup-android@v4
-      - run: |
-          sdkmanager "ndk;29.0.14206865" "cmake;4.1.2"
-      - run: bash tools/fetch-sherpa-onnx.sh
-      - run: bash tools/bergamot/build-android.sh arm64-v8a
-      - run: sed -i '/dependsOn(verifyBergamotLib)/d' app/build.gradle.kts || true
-      - run: ./gradlew :app:assembleDebug --stacktrace
-      - uses: actions/upload-artifact@v4
-        with: { name: dictate-apk, path: '**/*.apk', retention-days: 5 }
+
+      - name: Install NDK and CMake (versions pinned by the repo)
+        run: |
+          set -euo pipefail
+          NDK_VERSION="$(sed -n 's/^ndk = "\(.*\)"/\1/p' gradle/tools.versions.toml)"
+          CMAKE_VERSION="$(sed -n 's/^cmake = "\(.*\)"/\1/p' gradle/tools.versions.toml)"
+          echo "NDK=$NDK_VERSION CMake=$CMAKE_VERSION"
+          sdkmanager "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION"
+
+      - name: Fetch sherpa-onnx and build Bergamot
+        run: |
+          bash tools/fetch-sherpa-onnx.sh
+          bash tools/bergamot/build-android.sh arm64-v8a
+          sed -i '/dependsOn(verifyBergamotLib)/d' app/build.gradle.kts || true
+
+      - name: Prepare fork signing from secrets
+        env:
+          KEYSTORE_B64: ${{ secrets.DICTATE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.DICTATE_KEYSTORE_PASSWORD }}
+          KEY_ALIAS_VALUE: ${{ secrets.DICTATE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.DICTATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/dictate-fork.jks"
+          {
+            printf 'storeFile=%s\n' "$RUNNER_TEMP/dictate-fork.jks"
+            printf 'storePassword=%s\n' "$STORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$KEY_ALIAS_VALUE"
+            printf 'keyPassword=%s\n' "$KEY_PASSWORD"
+          } > keystore.properties
+
+      - name: Run fork update-checker unit tests
+        run: ./gradlew :app:testReleaseUnitTest --tests "dev.patrickgold.florisboard.app.update.ForkUpdatePolicyTest" -PprojectVersionCode=${{ steps.version.outputs.version_code }} -PforkArm64Only=true --stacktrace
+
+      - name: Build signed arm64 release APK
+        run: ./gradlew :app:assembleRelease -PprojectVersionCode=${{ steps.version.outputs.version_code }} -PforkArm64Only=true --stacktrace
+
+      - name: Publish fork Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          TARGET_REF: ${{ needs.decide.outputs.target_ref }}
+        run: |
+          set -euo pipefail
+          APK="$(find app/build/outputs/apk/release -name '*arm64-v8a*.apk' | head -n 1)"
+          test -n "$APK"
+          case "$APK" in
+            *unsigned*)
+              echo "::error::APK is unsigned ($APK) - signing secrets missing or rejected; refusing to publish."
+              exit 1
+              ;;
+          esac
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort | tail -n 1)"
+          "$APKSIGNER" verify --print-certs "$APK" | head -n 3 || true
+          TAG="fork-v${VERSION_NAME}-${VERSION_CODE}"
+          NOTES="Fork build of upstream ${TARGET_REF}: signed with the fork key, arm64-v8a only. Built by the Build Dictate APK workflow."
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK#dictate-arm64-v8a.apk" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "$APK#dictate-arm64-v8a.apk" --repo "$GITHUB_REPOSITORY" --title "Dictate ${VERSION_NAME} (fork build)" --notes "$NOTES" --target "$(git rev-parse HEAD)"
+          fi
+          echo "published $TAG"
