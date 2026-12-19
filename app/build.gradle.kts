@@ -111,7 +111,7 @@ configure<ApplicationExtension> {
     if (project.hasProperty("forkArm64Only")) {
         splits {
             abi {
-                enable = true
+                isEnable = true
                 reset()
                 include("arm64-v8a")
                 isUniversalApk = false
