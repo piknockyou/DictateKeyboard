@@ -16,6 +16,8 @@
 
 package dev.patrickgold.florisboard.app.update
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -53,6 +55,7 @@ fun ForkUpdateHost() {
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
     var offer by remember { mutableStateOf<ForkUpdateChecker.CheckResult.Offer?>(null) }
+    var stuckOffer by remember { mutableStateOf<ForkUpdateChecker.CheckResult.Stuck?>(null) }
     var busy by remember { mutableStateOf(false) }
     var canInstall by remember { mutableStateOf(ForkUpdateChecker.hasInstallPermission(context)) }
     var downloadProgress by remember { mutableStateOf<Float?>(null) }
@@ -64,11 +67,18 @@ fun ForkUpdateHost() {
                 // still-open dialog's button from Update to Install.
                 canInstall = ForkUpdateChecker.hasInstallPermission(context)
             }
-            if (event == Lifecycle.Event.ON_RESUME && offer == null && !busy) {
+            if (event == Lifecycle.Event.ON_RESUME && offer == null && stuckOffer == null && !busy) {
                 scope.launch {
-                    val result = ForkUpdateChecker.check(context, force = false)
-                    if (result is ForkUpdateChecker.CheckResult.Offer && !result.skippedByUser) {
-                        offer = result
+                    when (val result = ForkUpdateChecker.check(context, force = false)) {
+                        is ForkUpdateChecker.CheckResult.Offer ->
+                            if (!result.skippedByUser) {
+                                offer = result
+                            }
+                        is ForkUpdateChecker.CheckResult.Stuck ->
+                            if (!result.skippedByUser) {
+                                stuckOffer = result
+                            }
+                        else -> Unit
                     }
                 }
             }
@@ -111,6 +121,23 @@ fun ForkUpdateHost() {
             onSkip = {
                 ForkUpdateChecker.markSkipped(context, current.release.versionCode)
                 offer = null
+            },
+        )
+    }
+
+    stuckOffer?.let { current ->
+        ForkUpdateStuckDialog(
+            upstreamVersionName = current.upstreamVersionName,
+            onOpenGitHub = {
+                context.startActivity(
+                    Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/piknockyou/DictateKeyboard/actions")),
+                )
+                stuckOffer = null
+            },
+            onLater = { stuckOffer = null },
+            onDontRemind = {
+                ForkUpdateChecker.markStuckSkipped(context, current.upstreamVersionName)
+                stuckOffer = null
             },
         )
     }
@@ -168,6 +195,40 @@ fun ForkUpdateDialog(
         },
         dismissButton = {
             TextButton(onClick = onLater, enabled = !busy) {
+                Text(stringRes(R.string.fork_update__action_later))
+            }
+        },
+    )
+}
+
+@Composable
+fun ForkUpdateStuckDialog(
+    upstreamVersionName: String,
+    onOpenGitHub: () -> Unit,
+    onLater: () -> Unit,
+    onDontRemind: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onLater,
+        title = { Text(stringRes(R.string.fork_stuck__title)) },
+        text = {
+            Text(
+                stringRes(R.string.fork_stuck__dialog_message)
+                    .replace("{version}", upstreamVersionName),
+            )
+        },
+        confirmButton = {
+            Row {
+                TextButton(onClick = onDontRemind) {
+                    Text(stringRes(R.string.fork_update__action_skip_stuck))
+                }
+                TextButton(onClick = onOpenGitHub) {
+                    Text(stringRes(R.string.fork_update__action_open_github))
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onLater) {
                 Text(stringRes(R.string.fork_update__action_later))
             }
         },

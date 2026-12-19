@@ -63,6 +63,7 @@ import dev.patrickgold.florisboard.app.WHATS_NEW_TOURS
 import dev.patrickgold.florisboard.app.WhatsNewTourState
 import dev.patrickgold.florisboard.app.update.ForkUpdateChecker
 import dev.patrickgold.florisboard.app.update.ForkUpdateDialog
+import dev.patrickgold.florisboard.app.update.ForkUpdateStuckDialog
 import dev.patrickgold.florisboard.clipboardManager
 import dev.patrickgold.florisboard.lib.compose.FlorisScreen
 import dev.patrickgold.florisboard.lib.util.launchUrl
@@ -133,6 +134,7 @@ fun AboutScreen() = FlorisScreen {
         // explicitly asks is shown even a version they previously chose not to be asked about.
         var forkUpdateSummary by remember { mutableStateOf("") }
         var forkUpdateOffer by remember { mutableStateOf<ForkUpdateChecker.CheckResult.Offer?>(null) }
+        var forkUpdateStuckOffer by remember { mutableStateOf<ForkUpdateChecker.CheckResult.Stuck?>(null) }
         var forkUpdateBusy by remember { mutableStateOf(false) }
         var forkUpdateCanInstall by remember { mutableStateOf(ForkUpdateChecker.hasInstallPermission(context)) }
         var forkUpdateProgress by remember { mutableStateOf<Float?>(null) }
@@ -159,11 +161,13 @@ fun AboutScreen() = FlorisScreen {
                     forkUpdateScope.launch {
                         when (val result = ForkUpdateChecker.check(context, force = true)) {
                             is ForkUpdateChecker.CheckResult.Offer -> forkUpdateOffer = result
-                            is ForkUpdateChecker.CheckResult.Stuck ->
+                            is ForkUpdateChecker.CheckResult.Stuck -> {
+                                forkUpdateStuckOffer = result
                                 forkUpdateSummary = context.stringRes(
                                     R.string.fork_update__summary_stuck,
                                     "version" to result.upstreamVersionName,
                                 )
+                            }
                             ForkUpdateChecker.CheckResult.UpToDate ->
                                 forkUpdateSummary = context.stringRes(R.string.fork_update__summary_up_to_date)
                             else ->
@@ -210,6 +214,22 @@ fun AboutScreen() = FlorisScreen {
                 onSkip = {
                     ForkUpdateChecker.markSkipped(context, current.release.versionCode)
                     forkUpdateOffer = null
+                },
+            )
+        }
+        forkUpdateStuckOffer?.let { current ->
+            ForkUpdateStuckDialog(
+                upstreamVersionName = current.upstreamVersionName,
+                onOpenGitHub = {
+                    context.startActivity(
+                        Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/piknockyou/DictateKeyboard/actions")),
+                    )
+                    forkUpdateStuckOffer = null
+                },
+                onLater = { forkUpdateStuckOffer = null },
+                onDontRemind = {
+                    ForkUpdateChecker.markStuckSkipped(context, current.upstreamVersionName)
+                    forkUpdateStuckOffer = null
                 },
             )
         }

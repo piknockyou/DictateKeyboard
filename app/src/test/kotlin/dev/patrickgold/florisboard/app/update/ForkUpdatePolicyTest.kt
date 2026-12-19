@@ -179,6 +179,14 @@ class ForkUpdatePolicyTest {
     }
 
     @Test
+    fun `only the exact skipped upstream version suppresses the stuck reminder`() {
+        assertEquals(true, ForkUpdatePolicy.isStuckVersionSkipped("6.6.0", "6.6.0"))
+        assertEquals(false, ForkUpdatePolicy.isStuckVersionSkipped("6.6.1", "6.6.0"))
+        assertEquals(false, ForkUpdatePolicy.isStuckVersionSkipped("6.6.0", null))
+        assertEquals(false, ForkUpdatePolicy.isStuckVersionSkipped(null, "6.6.0"))
+    }
+
+    @Test
     fun `no upstream release or no fork release at all do not misfire`() {
         assertEquals(
             false,

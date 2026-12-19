@@ -919,6 +919,10 @@
     <string name="fork_update__summary_up_to_date" comment="Preference summary after a manual check found nothing newer">You’re up to date</string>
     <string name="fork_update__summary_failed" comment="Preference summary after a manual fork-update check failed">Check failed — tap to try again</string>
     <string name="fork_update__summary_stuck" comment="Preference summary when upstream released {version} but no fork build followed within 48 hours">Upstream {version} is out, but no fork build exists yet — the automatic build may have failed. Ask an agent to check the fork’s Actions tab.</string>
+    <string name="fork_stuck__title" comment="Title of the stuck fork-build dialog">Automatic update failed</string>
+    <string name="fork_stuck__dialog_message" comment="Message of the stuck fork-build dialog; {version} is the upstream version">Upstream {version} is out, but no fork build exists yet. The automatic build probably failed. Open the fork’s GitHub Actions page to see the failed run, or ask an agent to fix the merge.</string>
+    <string name="fork_update__action_open_github" comment="Button that opens the fork on GitHub">Open GitHub</string>
+    <string name="fork_update__action_skip_stuck" comment="Button that never shows the stuck dialog for this upstream version again">Don’t remind me for this version</string>
     <string name="fork_update__summary_permission" comment="Preference summary after the app had to send the user to the system install-permission setting">Allow installs for Dictate in system settings, then tap Check for updates again</string>
     <string name="about__whats_new__title" comment="Section/search label for the What\'s new tours">What’s new</string>
     <string name="about__whats_new__versioned" comment="Preference title reopening a specific version\'s tour; {version} e.g. 5.1">What’s new in {version}</string>
