@@ -117,6 +117,12 @@ configure<ApplicationExtension> {
                 isUniversalApk = false
             }
         }
+        // AGP rejects abiFilters together with split filters; the split above is the filter.
+        defaultConfig {
+            ndk {
+                abiFilters.clear()
+            }
+        }
     }
 
     buildFeatures {
