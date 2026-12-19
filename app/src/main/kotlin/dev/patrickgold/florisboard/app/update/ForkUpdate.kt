@@ -110,6 +110,7 @@ object ForkUpdateChecker {
     private const val PREFS_NAME = "fork_update"
     private const val KEY_LAST_CHECK_MS = "last_check_ms"
     private const val KEY_SKIPPED_VERSION_CODE = "skipped_version_code"
+    private const val KEY_DOWNLOADED_VERSION_CODE = "downloaded_version_code"
     private const val LATEST_RELEASE_URL =
         "https://api.github.com/repos/piknockyou/DictateKeyboard/releases/latest"
     private const val USER_AGENT = "DictateKeyboard-ForkUpdater"
@@ -131,8 +132,6 @@ object ForkUpdateChecker {
         ) : CheckResult
         data class Failed(val message: String?) : CheckResult
     }
-
-    enum class InstallOutcome { INSTALLER_OPENED, PERMISSION_NEEDED }
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -207,37 +206,77 @@ object ForkUpdateChecker {
         }
     }
 
-    suspend fun downloadAndInstall(
+    fun hasInstallPermission(context: Context): Boolean =
+        context.packageManager.canRequestPackageInstalls()
+
+    fun openInstallPermissionSettings(context: Context) {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+            Uri.parse("package:${context.packageName}"),
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+    }
+
+    /**
+     * Downloads the release APK, reporting progress as a 0..1 fraction (null while the total
+     * size is unknown). A completed download for exactly this build is reused as-is, so
+     * returning from the system install-permission setting never costs a second download.
+     * A failed download deletes the partial file and records nothing.
+     */
+    suspend fun downloadApk(
         context: Context,
         release: ForkUpdatePolicy.LatestForkRelease,
-    ): InstallOutcome = withContext(Dispatchers.IO) {
+        onProgress: (Float?) -> Unit,
+    ): File = withContext(Dispatchers.IO) {
         val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
         val apkFile = File(updatesDir, "dictate-update.apk")
+        val stored = prefs(context)
+        if (apkFile.isFile && apkFile.length() > 0L &&
+            stored.getInt(KEY_DOWNLOADED_VERSION_CODE, 0) == release.versionCode
+        ) {
+            onProgress(1f)
+            return@withContext apkFile
+        }
         val request = Request.Builder()
             .url(release.apkUrl)
             .header("User-Agent", USER_AGENT)
             .build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("Download failed: HTTP ${response.code}")
+        try {
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IOException("Download failed: HTTP ${response.code}")
+                }
+                val body = response.body ?: throw IOException("Empty download")
+                val total = body.contentLength()
+                var downloaded = 0L
+                var lastReportNs = 0L
+                body.byteStream().use { input ->
+                    apkFile.outputStream().use { output ->
+                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            output.write(buffer, 0, read)
+                            downloaded += read
+                            val nowNs = System.nanoTime()
+                            if (nowNs - lastReportNs >= 100_000_000L) {
+                                lastReportNs = nowNs
+                                onProgress(if (total > 0) downloaded.toFloat() / total else null)
+                            }
+                        }
+                    }
+                }
             }
-            val body = response.body ?: throw IOException("Empty download")
-            body.byteStream().use { input ->
-                apkFile.outputStream().use { output -> input.copyTo(output) }
-            }
+        } catch (e: Exception) {
+            apkFile.delete()
+            throw e
         }
-        withContext(Dispatchers.Main) { installDownloadedApk(context, apkFile) }
+        stored.edit().putInt(KEY_DOWNLOADED_VERSION_CODE, release.versionCode).apply()
+        onProgress(1f)
+        apkFile
     }
 
-    private fun installDownloadedApk(context: Context, apkFile: File): InstallOutcome {
-        if (!context.packageManager.canRequestPackageInstalls()) {
-            val intent = Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}"),
-            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
-            return InstallOutcome.PERMISSION_NEEDED
-        }
+    fun installDownloadedApk(context: Context, apkFile: File) {
         val uri = FileProvider.getUriForFile(
             context,
             "${context.packageName}.provider.file",
@@ -247,6 +286,5 @@ object ForkUpdateChecker {
             .setDataAndType(uri, "application/vnd.android.package-archive")
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(intent)
-        return InstallOutcome.INSTALLER_OPENED
     }
 }

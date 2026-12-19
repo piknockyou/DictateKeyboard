@@ -43,6 +43,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -65,6 +66,9 @@ import dev.patrickgold.florisboard.app.update.ForkUpdateDialog
 import dev.patrickgold.florisboard.clipboardManager
 import dev.patrickgold.florisboard.lib.compose.FlorisScreen
 import dev.patrickgold.florisboard.lib.util.launchUrl
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.patrickgold.jetpref.datastore.ui.Preference
 import org.florisboard.lib.android.stringRes
 import org.florisboard.lib.compose.FlorisCanvasIcon
@@ -130,7 +134,19 @@ fun AboutScreen() = FlorisScreen {
         var forkUpdateSummary by remember { mutableStateOf("") }
         var forkUpdateOffer by remember { mutableStateOf<ForkUpdateChecker.CheckResult.Offer?>(null) }
         var forkUpdateBusy by remember { mutableStateOf(false) }
+        var forkUpdateCanInstall by remember { mutableStateOf(ForkUpdateChecker.hasInstallPermission(context)) }
+        var forkUpdateProgress by remember { mutableStateOf<Float?>(null) }
         val forkUpdateScope = rememberCoroutineScope()
+        val forkUpdateLifecycleOwner = LocalLifecycleOwner.current
+        DisposableEffect(forkUpdateLifecycleOwner) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    forkUpdateCanInstall = ForkUpdateChecker.hasInstallPermission(context)
+                }
+            }
+            forkUpdateLifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { forkUpdateLifecycleOwner.lifecycle.removeObserver(observer) }
+        }
         Preference(
             icon = Icons.Default.Refresh,
             modifier = Modifier.settingsSearchAnchor("fork_update__check__title"),
@@ -157,20 +173,32 @@ fun AboutScreen() = FlorisScreen {
             ForkUpdateDialog(
                 release = current.release,
                 busy = forkUpdateBusy,
+                progress = forkUpdateProgress,
+                installReady = forkUpdateCanInstall,
                 onUpdate = {
-                    forkUpdateBusy = true
-                    forkUpdateScope.launch {
-                        try {
-                            val outcome = ForkUpdateChecker.downloadAndInstall(context, current.release)
-                            if (outcome == ForkUpdateChecker.InstallOutcome.PERMISSION_NEEDED) {
+                    if (!ForkUpdateChecker.hasInstallPermission(context)) {
+                        // Permission first, before any download: the dialog stays open
+                        // behind the system setting; returning users tap Install directly.
+                        forkUpdateSummary =
+                            context.stringRes(R.string.fork_update__summary_permission)
+                        ForkUpdateChecker.openInstallPermissionSettings(context)
+                    } else {
+                        forkUpdateBusy = true
+                        forkUpdateProgress = null
+                        forkUpdateScope.launch {
+                            try {
+                                val apkFile = ForkUpdateChecker.downloadApk(context, current.release) { fraction ->
+                                    forkUpdateProgress = fraction
+                                }
+                                ForkUpdateChecker.installDownloadedApk(context, apkFile)
+                                forkUpdateOffer = null
+                            } catch (e: Exception) {
                                 forkUpdateSummary =
-                                    context.stringRes(R.string.fork_update__summary_permission)
+                                    context.stringRes(R.string.fork_update__summary_failed)
                             }
-                        } catch (e: Exception) {
-                            forkUpdateSummary = context.stringRes(R.string.fork_update__summary_failed)
+                            forkUpdateBusy = false
+                            forkUpdateProgress = null
                         }
-                        forkUpdateBusy = false
-                        forkUpdateOffer = null
                     }
                 },
                 onLater = { forkUpdateOffer = null },

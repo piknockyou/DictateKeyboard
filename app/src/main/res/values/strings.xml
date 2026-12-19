@@ -909,6 +909,7 @@
     <string name="fork_update__title" comment="Title of the fork-build update dialog">Update available</string>
     <string name="fork_update__dialog_message" comment="Message of the fork-build update dialog; {version} is the new version name">Dictate {version} is available. Install it now?</string>
     <string name="fork_update__action_update" comment="Button that downloads and installs the offered fork build">Update</string>
+    <string name="fork_update__action_install" comment="Button that installs the already-downloaded fork build">Install</string>
     <string name="fork_update__action_later" comment="Button that postpones the offered fork build">Later</string>
     <string name="fork_update__action_skip_version" comment="Button that never offers this exact fork build again">Don’t ask for this version</string>
     <string name="fork_update__downloading" comment="Dialog text while the fork APK downloads">Downloading…</string>
