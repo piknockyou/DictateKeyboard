@@ -31,6 +31,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 jobs:
   decide:
@@ -77,6 +78,7 @@ jobs:
       - name: Merge upstream target into this branch
         env:
           TARGET_REF: ${{ needs.decide.outputs.target_ref }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -88,8 +90,25 @@ jobs:
             *) MERGE_REF="upstream/$TARGET_REF" ;;
           esac
           if ! git merge --no-edit "$MERGE_REF"; then
+            CONFLICT_FILES="$(git diff --name-only --diff-filter=U | paste -sd ',' - || true)"
             git merge --abort || true
-            echo "::error::Merging $TARGET_REF into this fork branch conflicted; nothing was pushed. Resolve the conflict in the fork, then re-run."
+            TITLE="Upstream sync conflict: $TARGET_REF on ${GITHUB_REF_NAME}"
+            RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            BODY="Automated upstream sync failed; nothing was pushed and no Release was published.
+
+          - Target: $TARGET_REF
+          - Branch: ${GITHUB_REF_NAME}
+          - Failed run: $RUN_URL
+          - Conflicting files: ${CONFLICT_FILES:-unknown}
+
+          Resolve the merge preserving the fork additions (see the fork-sync unit in the maintainer's engineer-software skill), push the result, then re-run the workflow manually with force."
+            EXISTING="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$TITLE" --json number --jq '.[0].number' 2>/dev/null || true)"
+            if [ -n "$EXISTING" ]; then
+              gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "$BODY" || echo "::warning::could not comment on existing sync-conflict issue"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "$BODY" || echo "::warning::could not create sync-conflict issue"
+            fi
+            echo "::error::Merging $TARGET_REF into this fork branch conflicted; nothing was pushed. See the sync-conflict issue opened on this repository."
             exit 1
           fi
           git push origin "HEAD:${GITHUB_REF_NAME}"
