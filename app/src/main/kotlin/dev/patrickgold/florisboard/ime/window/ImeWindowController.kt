@@ -18,11 +18,13 @@ package dev.patrickgold.florisboard.ime.window
 
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.max
 import androidx.compose.ui.unit.min
 import androidx.compose.ui.unit.width
 import dev.patrickgold.florisboard.app.FlorisPreferenceModel
+import dev.patrickgold.florisboard.ime.keyboard.SplitLayoutMinWindowWidth
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -101,6 +103,15 @@ class ImeWindowController(
     val isWindowShown: StateFlow<Boolean>
         field = MutableStateFlow(false)
 
+    /**
+     * Whether the platform is blurring the app behind the keyboard right now. Changes while the keyboard is up,
+     * for example when battery saver comes on.
+     *
+     * @see ImeWindowBlur
+     */
+    val isBackdropBlurred: StateFlow<Boolean>
+        field = MutableStateFlow(false)
+
     private val updateConfigMutex = Mutex()
 
     init {
@@ -109,7 +120,7 @@ class ImeWindowController(
             prefs.keyboard.windowConfig.asFlow(),
         ) { rootInsets, windowConfigByType ->
             val typeGuess = rootInsets.formFactor.typeGuess
-            windowConfigByType[typeGuess] ?: ImeWindowConfig.Default
+            (windowConfigByType[typeGuess] ?: ImeWindowConfig.Default).shownIn(rootInsets.boundsDp.width)
         }.collectIn(scope) { windowConfig ->
             activeWindowConfig.value = windowConfig
         }
@@ -159,6 +170,13 @@ class ImeWindowController(
      */
     fun updateWindowInsets(newInsets: ImeInsets.Window) {
         activeWindowInsets.value = newInsets
+    }
+
+    /**
+     * Updates whether there is a blur behind the keyboard. Should be called exclusively by [ImeWindowBlur].
+     */
+    fun updateBackdropBlurred(isBlurred: Boolean) {
+        isBackdropBlurred.value = isBlurred
     }
 
     /**
@@ -251,7 +269,7 @@ class ImeWindowController(
 
     fun onWindowShown(): Boolean {
         val shown = isWindowShown.compareAndSet(expect = false, update = true)
-        if (shown && takeEditorRequest()) editor.enable()
+        if (shown && editorRequest.take()) editor.enable()
         return shown
     }
 
@@ -339,6 +357,10 @@ class ImeWindowController(
          * and floating are three answers to the same question and only one of them can be on.
          */
         fun toggleSplitLayout() {
+            // Not where it would not be shown anyway (see [ImeWindowConfig.shownIn]): it would only be saved for
+            // later. The quick action is greyed out there, but a gesture can carry the same key code.
+            val rootWidth = activeRootInsets.value.boundsDp.width
+            if (rootWidth > 0.dp && rootWidth < SplitLayoutMinWindowWidth) return
             updateWindowConfig { config ->
                 when (config.mode) {
                     ImeWindowMode.FIXED -> {
@@ -609,31 +631,19 @@ class ImeWindowController(
     }
 
     companion object {
-        /** How long a request from the settings waits for the keyboard to open before it lapses. */
-        private const val EDITOR_REQUEST_TTL_NANOS = 3_000_000_000L
-
-        @Volatile
-        private var editorRequestedAt = 0L
+        private val editorRequest = KeyboardOpenRequest()
 
         /**
          * Opens the size editor from the settings' "Keyboard size" row (Dictate). The height used to be
          * reachable only through the Resize action, so people looked for it under the key gap, which never
-         * changes it (#365). The row focuses the settings' preview field, so the keyboard is usually not up
-         * yet: the request then waits for the window to be shown, and lapses after a few seconds so that it
-         * cannot surface later in some other app's field.
+         * changes it (#365). See [KeyboardOpenRequest] for a keyboard that is not up yet.
          */
         fun requestEditor(controller: ImeWindowController?) {
             if (controller != null && controller.isWindowShown.value) {
                 controller.editor.enable()
             } else {
-                editorRequestedAt = System.nanoTime()
+                editorRequest.make()
             }
-        }
-
-        private fun takeEditorRequest(): Boolean {
-            val at = editorRequestedAt
-            editorRequestedAt = 0L
-            return at != 0L && System.nanoTime() - at < EDITOR_REQUEST_TTL_NANOS
         }
     }
 }

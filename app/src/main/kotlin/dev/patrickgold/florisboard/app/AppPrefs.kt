@@ -320,7 +320,8 @@ abstract class FlorisPreferenceModel : PreferenceModel() {
         // The provider that takes over a dictation the active transcription provider cannot handle, as a
         // provider account id; empty is off. The on-device engine (issue #104, id "local") takes over when
         // the device is offline or the request times out; any other set-up provider (issue #455) only when
-        // the active one cannot be reached at all. See TranscriptionFallback. Replaces the boolean
+        // the active one cannot be reached at all. Either takes over from a provider that answers with an
+        // error (issue #524). See TranscriptionFallback. Replaces the boolean
         // `dictate__local_fallback_enabled`, which migrate() carries over as "local".
         val transcriptionFallbackId = string(
             key = "dictate__transcription_fallback",
@@ -443,15 +444,14 @@ abstract class FlorisPreferenceModel : PreferenceModel() {
             key = "dictate__keep_screen_awake",
             default = true,
         )
-        // How the recording indicator moves while dictating — the Smartbar's red dot and the classic
-        // layout's record button (issue #238). Defaults to LEVEL (mic-reactive), which doubles as
-        // feedback that the microphone is hearing something; PULSE restores the pre-rewrite look and
-        // STATIC removes the movement entirely for anyone who finds it distracting while speaking.
-        // WAVE (issue #371) swaps the Smartbar dot for a scrolling waveform, which is the only one of
-        // the four that shows whether the *last* second was quiet.
+        // How the recording indicator moves while dictating — the Smartbar's recording bar and the classic
+        // layout's record button (issue #238). Defaults to PULSE, the red dot beating beside a time in the
+        // middle of the bar: Jannis chose it over the voice-driven dot (LEVEL) and the waveform (WAVE, #371)
+        // on 2026-12-28. The waveform needs the middle for itself and pushes the time to the edge. STATIC
+        // removes the movement entirely for anyone who finds it distracting while speaking.
         val recordingAnimation = enum(
             key = "dictate__recording_animation",
-            default = DictateRecordingAnimation.LEVEL,
+            default = DictateRecordingAnimation.PULSE,
         )
         // Skip transcription when a local Silero VAD finds no speech in the recording, so silent clips
         // don't produce "ghost text" hallucinations or waste API credits (issue #93). Default on.
@@ -653,6 +653,13 @@ abstract class FlorisPreferenceModel : PreferenceModel() {
         )
         val floatingButtonPauseEnabled = boolean(
             key = "dictate__floating_button_pause_enabled",
+            default = false,
+        )
+        // The mic switch among the floating button's extra buttons: moves the running recording to the
+        // other microphone (phone or Bluetooth) while a Bluetooth device is connected. Off by default like
+        // every other addition to the bubble (#408).
+        val floatingButtonMicSwitch = boolean(
+            key = "dictate__floating_button_mic_switch",
             default = false,
         )
         // Optional undo control on the floating button (issue #133): when on, an undo button appears

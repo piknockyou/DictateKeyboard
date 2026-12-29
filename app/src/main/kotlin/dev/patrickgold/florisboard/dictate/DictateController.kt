@@ -10,6 +10,7 @@
 
 package dev.patrickgold.florisboard.dictate
 
+import android.animation.ValueAnimator
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -44,9 +45,12 @@ import dev.patrickgold.florisboard.dictate.audio.AudioEncode
 import dev.patrickgold.florisboard.dictate.audio.AudioSpeedUp
 import dev.patrickgold.florisboard.dictate.audio.BluetoothMicRouter
 import dev.patrickgold.florisboard.dictate.audio.LiveSpeechSplitter
+import dev.patrickgold.florisboard.dictate.audio.MicRoute
+import dev.patrickgold.florisboard.dictate.audio.MicSwap
 import dev.patrickgold.florisboard.dictate.audio.SmartTurnModel
 import dev.patrickgold.florisboard.dictate.audio.Pcm16Resampler
 import dev.patrickgold.florisboard.dictate.audio.RecordingController
+import dev.patrickgold.florisboard.dictate.audio.RouteReopen
 import dev.patrickgold.florisboard.dictate.audio.SpeechGate
 import dev.patrickgold.florisboard.dictate.cloud.DictateCloud
 import dev.patrickgold.florisboard.dictate.cloud.DictateCloudApi
@@ -93,6 +97,7 @@ import dev.patrickgold.florisboard.dictate.provider.TranscriptionRequest
 import dev.patrickgold.florisboard.dictate.overlay.AccessibilitySink
 import dev.patrickgold.florisboard.dictate.overlay.DictateAccessibilityService
 import dev.patrickgold.florisboard.dictate.overlay.floatingButtonTapBuzzes
+import dev.patrickgold.florisboard.dictate.overlay.MicSwitch
 import dev.patrickgold.florisboard.dictate.provider.chatModelFor
 import dev.patrickgold.florisboard.dictate.provider.chatModelIsPresetDefault
 import dev.patrickgold.florisboard.dictate.provider.rewordingBlocker
@@ -204,8 +209,8 @@ object DictateController {
             val localModel: String? = null,
             val startedAtMs: Long,
             /**
-             * The fallback provider this dictation was handed to because the active one could not be
-             * reached (#455), by name; null while the active provider is the one transcribing.
+             * The fallback provider this dictation was handed to because the active one could not do it
+             * (#455), by name; null while the active provider is the one transcribing.
              */
             val via: String? = null,
         ) : UiState {
@@ -225,7 +230,16 @@ object DictateController {
             val detail: String? = null,
             /** Informational (not a failure), e.g. "no speech detected" — rendered neutral, not red. */
             val neutral: Boolean = false,
-        ) : UiState
+            /**
+             * The recording is kept behind an [action] that is not the resend itself: the chip then offers ↻
+             * next to it, and stays while the settings it opened are used, so a dictation refused over a wrong
+             * key goes out again once the key is right (#524).
+             */
+            val canResend: Boolean = false,
+        ) : UiState {
+            /** Whether the kept recording can go out again from here, as the chip's one button or beside it. */
+            val offersResend: Boolean get() = action == ErrorAction.RESEND || canResend
+        }
         /**
          * Offer to send a recording that was interrupted because the keyboard closed mid-recording: the
          * audio was finalized and persisted, so on the next keyboard open this neutral (non-error) chip
@@ -273,6 +287,9 @@ object DictateController {
          * balance is spent — the one out-of-quota case this app can actually resolve.
          */
         TOP_UP,
+
+        /** Open the page that explains and sets up rewording ([openRewordingSetup]). */
+        SET_UP_REWORDING,
     }
 
     /**
@@ -364,6 +381,17 @@ object DictateController {
      */
     private var realtimeHandedOver = ""
 
+    /** Whether the field has shown the live preview it holds now at least once since its first word (#525). */
+    private var previewSeen = false
+
+    /**
+     * What the live preview wrote into a field that never showed it (issue #525), or null. Such a field
+     * looks exactly as if the user had deleted the text, on every update again: each word was handed over and
+     * the next one started afresh, without a space and with a capital (`Okay.JetztMacheIchEs`). From here on
+     * the words wait for the stop. The seam needs the text because the field cannot tell what stands in it.
+     */
+    private var previewUnseen: String? = null
+
     /**
      * How the dictation currently in the field meets the text in front of it — the separator, a space or
      * nothing (issue #443), and the case of its first letter (#476); see [seamFor]. Decided once, at the
@@ -435,6 +463,7 @@ object DictateController {
     // from the configured one. A connection that drops halfway through a long dictation leaves both set.
     private var segmentFallbackEngine: HistoryEngine? = null
     private var segmentAnsweredAsConfigured = false
+    @Volatile private var segmentRefusedBy: RefusedProvider? = null  // whom a fallback stepped in for, and why (#524)
     private val _segmentFlushCount = MutableStateFlow(0)
     /** Monotonic count of segment cuts — the recording bar flashes the Next button on each change (#170). */
     val segmentFlushCount: StateFlow<Int> = _segmentFlushCount.asStateFlow()
@@ -453,16 +482,16 @@ object DictateController {
     private fun setPushToTalk(
         phase: PushToTalkPhase = _pushToTalkVisuals.value.phase,
         lockFlash: Boolean = _pushToTalkVisuals.value.lockFlash,
-        discarding: Boolean = _pushToTalkVisuals.value.discarding,
+        discard: DiscardMotion = _pushToTalkVisuals.value.discard,
     ) {
-        _pushToTalkVisuals.value = PushToTalkVisuals(phase, lockFlash, discarding)
+        _pushToTalkVisuals.value = PushToTalkVisuals(phase, lockFlash, discard)
         _pushToTalkPhase.value = phase
     }
 
     private val _pushToTalkPhase = MutableStateFlow(PushToTalkPhase.NONE)
     /**
      * Where a hold-to-record gesture currently stands, so the recording bar can show the matching
-     * affordance ("slide to cancel", the armed-cancel state, or the ordinary bar once locked).
+     * affordance ("slide to cancel" while it is held, the ordinary bar once locked).
      */
     val pushToTalkPhase: StateFlow<PushToTalkPhase> = _pushToTalkPhase.asStateFlow()
 
@@ -473,7 +502,6 @@ object DictateController {
     private val _lockSlideProgress = MutableStateFlow(0f)
     /** How far the finger has slid towards the lock, 0..1 — the lock target fills with it. */
     val lockSlideProgress: StateFlow<Float> = _lockSlideProgress.asStateFlow()
-
 
     /**
      * Set when the finger is lifted before [startRecording]'s job has produced a recorder. Starting is
@@ -535,14 +563,42 @@ object DictateController {
     private var focusRequest: AudioFocusRequest? = null
     private var btRouter: BluetoothMicRouter? = null
 
+    private val _micRoute = MutableStateFlow(MicRoute.None)
+    /**
+     * Which microphone the latest start (or route handover, #411) settled on. [btRouter] cannot say: it is
+     * assigned before the activation is attempted, so it is non-null for a failed attempt as well.
+     */
+    val micRoute: StateFlow<MicRoute> = _micRoute.asStateFlow()
+
+    private val _micSwitched = MutableSharedFlow<MicRoute>(
+        replay = 0,
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    /**
+     * Emits the new route once a [swapMicUnderRecording] has handed the recorder over; the bubble labels
+     * it. [micRoute] cannot say it: it also moves while the swap is still under way, and the note must
+     * come after the new microphone is the one recording.
+     */
+    val micSwitched: SharedFlow<MicRoute> = _micSwitched.asSharedFlow()
+
     // The input-device watch that runs for the length of a recording (#411), and the coroutine that
     // answers a lost microphone. Both are torn down by [cleanupAudioRouting], i.e. by every stop path.
     private var deviceWatch: AudioDeviceCallback? = null
     private var deviceWatchManager: AudioManager? = null
     private var routeChangeJob: Job? = null
+    // The reopen of the phone's microphone that a Bluetooth input appearing under it asks for, and whether
+    // its swap is past the point where it can be rescheduled. Also torn down by [cleanupAudioRouting].
+    private var routeReopenJob: Job? = null
+    @Volatile private var routeReopenSwapping = false
     // Handovers already done in this dictation. Bounded, because a route that keeps handing back silence
     // would otherwise be answered with a swap every second and a half for the length of the recording.
     private var routeSwaps = 0
+    // Bumped when a user's microphone swap begins and again when it ends. A lost-route report remembers
+    // the value it was made under, and one made before a swap belongs to the microphone that swap took
+    // away: the old recorder's last read error, or the zeros the headset sent while it was being left.
+    // Stays 0 for a recording that never uses the switch.
+    @Volatile private var swapGeneration = 0
 
     /** When true, the next finished recording is fed to the rewording model instead of committed. */
     private var livePromptArmed = false
@@ -783,6 +839,9 @@ object DictateController {
     private const val RESCUED_AUDIO_NAME = "dictate_rescued.wav"
     /** The recording handed to the fallback provider (#455), with the original's extension appended. */
     private const val FALLBACK_AUDIO_BASENAME = "dictate_fallback"
+
+    /** How a [transcribe] ended that passed its dictation on to the fallback provider: not at all, yet. */
+    private const val OUTCOME_HANDED_OVER = "fallback"
     // Realtime (#128, #372, #447): how often the wait after finish() reads the session's backlog and the
     // time of the last text. The rules themselves are RealtimeTailWatch's; the session's own close wakes
     // the wait at once, so this only sets how promptly silence and a drained queue are noticed.
@@ -796,6 +855,9 @@ object DictateController {
     // At most this many handovers per dictation. A route that answers every swap with more silence is
     // not going to be fixed by a fourth attempt, and repeating it would cut the recording to pieces.
     private const val MAX_ROUTE_SWAPS = 3
+
+    /** The reason of a lost route whose device is gone, as opposed to one that has fallen silent. */
+    private const val ROUTE_LOST_REMOVED = "deviceRemoved"
 
     /**
      * 20 Hz is responsive for a voice indicator while avoiding a display-rate UI loop. Internal because
@@ -814,51 +876,93 @@ object DictateController {
      */
     private const val HELD_STOP_MATCH_CHARS = 64
 
-    /** Cumulative recorded audio (seconds) after which the rate / donate nudges appear (roadmap 9.7/9.8). */
-
-    /** How long the discarded mic takes to reach the bin; the bar outlives the recording by this much. */
-    const val PUSH_TO_TALK_FLIGHT_MS = 950L
-
     /** How long the key shows a lock after latching, before dissolving into its ordinary icon. */
-    const val PUSH_TO_TALK_LOCK_FLASH_MS = 600L
+    private const val PUSH_TO_TALK_LOCK_FLASH_MS = 750L
 
+    // Cumulative recorded audio after which the rate / donate nudges appear (roadmap 9.7/9.8).
     // Jannis, 2026-11-05: 3 and 5 minutes put the two asks a couple of dictations apart in somebody's
     // first days, so they now leave a real stretch of use between them.
     private const val RATE_THRESHOLD_SECONDS = 300L    // 5 min
     private const val DONATE_THRESHOLD_SECONDS = 600L  // 10 min
 
     /**
-     * Single entry point for the mic button: starts recording, or stops and transcribes. [target]
-     * selects where the finished text goes — the keyboard editor for the in-keyboard mic (default), or
-     * the accessibility-injected field for the floating button (issue #88). It is latched when a fresh
-     * recording starts, so the stop tap from the same source uses the same destination.
-     */
-    /**
      * Hold-to-record (issue #235), the walkie-talkie alternative to the tap-toggle [onMicClick]. The
-     * gesture layer calls [onPushToTalkDown] on press, [onPushToTalkSlide] as the finger moves,
-     * [lockPushToTalk] when it is slid far enough up, and [onPushToTalkUp] on release.
+     * gesture layer calls [onPushToTalkPress] when the finger lands, [onPushToTalkHold] once the press is
+     * too long for a tap, [onPushToTalkSlide] as the finger moves, [lockPushToTalk] when it is slid far
+     * enough up, and [onPushToTalkUp] or [onPushToTalkTap] on release.
      *
      * Works for plain and real-time recordings alike — both are a start/stop pair, and real-time even
      * suits it better because text appears while the finger is still down. Long-form segmented is
      * excluded by the caller: holding a finger down for a ten-minute dictation defeats the point.
+     *
+     * The recording starts here and not once the press has proved to be a hold. The mic answers the finger
+     * at once now, and whoever sees it answer begins to speak: waiting out the hold delay lost the first
+     * 300 ms of that. A tap keeps the recording it finds running, so nothing is started twice.
+     *
+     * Returns whether the press has been answered, by a recording or by the message that says why there is
+     * none. If not, a tap still has to be delivered as the ordinary key press.
      */
-    fun onPushToTalkDown(context: Context, target: OutputTarget = OutputTarget.IME) {
+    fun onPushToTalkPress(context: Context): Boolean {
+        endDiscard()
         // Idempotent: the gesture layer can be torn down and restarted mid-press (a recomposition with a
-        // new pointerInput key), and re-entering here would otherwise restart the clock — making a long
-        // hold look like a tap — and start a second recording. The window is widest with real-time on,
-        // where opening the socket keeps the state Idle for longer.
-        if (_pushToTalkPhase.value != PushToTalkPhase.NONE) return
-        if (!canStartRecording()) return
+        // new pointerInput key), and re-entering here would otherwise start a second recording.
+        if (_pushToTalkPhase.value.fingerDown || !canStartRecording()) return false
         pttStopPending = false
-        // A new hold always starts where the key is. Latching ends the gesture through lockPushToTalk,
-        // which never cleared these, so the next mic was drawn at the height the last one was let go at
-        // until the first movement corrected it.
+        clearSlide()
+        setPushToTalk(phase = PushToTalkPhase.PRESSED, lockFlash = false)
+        // Starting a recording gives up the audio an offer on the bar still holds (an interrupted or failed
+        // dictation), and a finger that merely brushed the mic must not do that. There the start waits
+        // until the press is a tap or a hold, as it always did.
+        if (_state.value !is UiState.Idle) return false
+        startHeldRecording(context)
+        return true
+    }
+
+    /**
+     * The press is a hold. Returns false when there is nothing to hold, because the recording was refused
+     * or has already failed, so the gesture layer lets go of the finger.
+     */
+    fun onPushToTalkHold(context: Context): Boolean {
+        if (_pushToTalkPhase.value == PushToTalkPhase.HOLDING) return true
+        if (_pushToTalkPhase.value != PushToTalkPhase.PRESSED) return false
+        if (!isRecordingOrStarting() && !startHeldRecording(context)) return false
+        setPushToTalk(phase = PushToTalkPhase.HOLDING)
+        return true
+    }
+
+    /** Lifted before it became a hold: an ordinary tap, so the recording the press started runs on its own. */
+    fun onPushToTalkTap() {
+        if (!_pushToTalkPhase.value.fingerDown) return
+        setPushToTalk(phase = PushToTalkPhase.NONE)
+        clearSlide()
+    }
+
+    /**
+     * Puts the slide back to where the key is: for every new recording, and for one that runs on without the
+     * finger. Not when the recording ends with the gesture. The bar draws from these directly and is still
+     * being shown out then, and it would be seen with its bin shut and its hint back for one frame.
+     */
+    private fun clearSlide() {
         _cancelSlideProgress.value = 0f
         _lockSlideProgress.value = 0f
-        setPushToTalk(phase = PushToTalkPhase.HOLDING)
-        outputTarget = target
-        startRecording(context)
     }
+
+    /** The system took the press away before it became anything: whatever it started is dropped. */
+    fun onPushToTalkAborted(context: Context) {
+        if (isRecordingOrStarting()) onPushToTalkUp(context, send = false) else onPushToTalkTap()
+    }
+
+    /** Starts the recording under the finger; false when it was refused, which leaves nothing to hold. */
+    private fun startHeldRecording(context: Context): Boolean {
+        outputTarget = OutputTarget.IME
+        startRecording(context)
+        if (isRecordingOrStarting()) return true
+        setPushToTalk(phase = PushToTalkPhase.NONE)
+        return false
+    }
+
+    private fun isRecordingOrStarting(): Boolean =
+        startJob?.isCompleted == false || (_state.value is UiState.Recording && !discardingBar)
 
     /**
      * Reports how far the finger has slid towards the cancel target: [progress] 0..1, where 1 means it
@@ -867,33 +971,27 @@ object DictateController {
      * already thrown away. Returns true once the gesture is over so the caller can stop tracking.
      */
     fun onPushToTalkSlide(progress: Float): Boolean {
-        if (!_pushToTalkPhase.value.isHolding) return _pushToTalkPhase.value != PushToTalkPhase.LOCKED
+        if (!_pushToTalkPhase.value.fingerDown) return _pushToTalkPhase.value != PushToTalkPhase.LOCKED
         _cancelSlideProgress.value = progress.coerceIn(0f, 1f)
         if (progress >= 1f) {
-                        setPushToTalk(phase = PushToTalkPhase.CANCEL_ARMED, discarding = true)
-            cancelRecording(keepBarForMs = PUSH_TO_TALK_FLIGHT_MS + 120L)
+            cancelRecording(DiscardMotion.THROWN)
             return true
         }
         return false
     }
 
-    /** Slide-down progress towards the lock, 0..1 — drives how far the lock target fills. */
+    /** Slide-up progress towards the lock, 0..1 — drives how far the lock target closes. */
     fun onPushToTalkLockSlide(progress: Float) {
-        if (_pushToTalkPhase.value.isHolding) _lockSlideProgress.value = progress.coerceIn(0f, 1f)
+        if (_pushToTalkPhase.value.fingerDown) _lockSlideProgress.value = progress.coerceIn(0f, 1f)
     }
 
-    /** Aborts a held recording outright — the gesture was taken over (bubble drag) or the system cancelled it. */
-    fun cancelPushToTalk() {
-        if (_pushToTalkPhase.value == PushToTalkPhase.NONE) return
-        cancelRecording()
-    }
-
-    /** Latches the recording so it keeps running after the finger lifts (slide down into the lock). */
+    /** Latches the recording so it keeps running after the finger lifts (slide up into the lock). */
     fun lockPushToTalk() {
         if (_pushToTalkPhase.value == PushToTalkPhase.HOLDING) {
             // Latched *and* flashing in the same emission: as two flows the key was drawn once with
             // its ordinary icon in between, which is exactly the frame this replaces.
             setPushToTalk(phase = PushToTalkPhase.LOCKED, lockFlash = true)
+            clearSlide()
             scope.launch {
                 delay(PUSH_TO_TALK_LOCK_FLASH_MS)
                 setPushToTalk(lockFlash = false)
@@ -910,19 +1008,9 @@ object DictateController {
      * silently drop it. The gesture layer decides which, since only it knows when the finger landed.
      */
     fun onPushToTalkUp(context: Context, send: Boolean) {
-        val phase = _pushToTalkPhase.value
         // Locked: the recording carries on and is ended by the stop button, exactly like tap-toggle.
-        if (phase == PushToTalkPhase.LOCKED || phase == PushToTalkPhase.NONE) return
-        // Released on the discard target: go straight there without passing through NONE, which would be
-        // one emission in which the mic is neither held nor flying — and therefore not on screen.
-        if (phase == PushToTalkPhase.CANCEL_ARMED) {
-            setPushToTalk(phase = PushToTalkPhase.CANCEL_ARMED, discarding = true)
-            cancelRecording(keepBarForMs = PUSH_TO_TALK_FLIGHT_MS + 120L)
-            return
-        }
+        if (!_pushToTalkPhase.value.fingerDown) return
         setPushToTalk(phase = PushToTalkPhase.NONE)
-        _cancelSlideProgress.value = 0f
-        _lockSlideProgress.value = 0f
         // Still starting up — let the start job end it the moment the recorder exists, whichever way it is
         // to end. Cancelling the job part way instead would be taken by its own catch for a recording that
         // failed, and a release just past the tap window lands in exactly that stretch.
@@ -957,9 +1045,10 @@ object DictateController {
      * on a plain idle keyboard, which it did not while this was an `is UiState.Idle` check.
      */
     fun canStartRecording(): Boolean = when {
-        discardingBar -> false
         // A start still under way already owns the next recording; see [startRecording] (#147).
         startJob?.isCompleted == false -> false
+        // Only a bar that is being shown out; see [endDiscard].
+        discardingBar -> true
         else -> when (_state.value) {
             is UiState.Recording, is UiState.Transcribing, is UiState.Rewording -> false
             else -> true
@@ -967,16 +1056,36 @@ object DictateController {
     }
 
     /**
-     * True while the recording bar is only still on screen so a discarded mic has somewhere to land.
-     * Nothing is being captured any more, so every entry point has to step aside rather than act on a
-     * state that looks like a live recording but is not one.
+     * True while the recording bar is only still on screen so a discarded recording has a bin to land in.
+     * Nothing is being captured any more, so every entry point has to call [endDiscard] first rather than
+     * act on a state that looks like a live recording but is not one.
      */
     @Volatile private var discardingBar = false
 
+    /** Takes that bar away once its [DiscardMotion] has played. */
+    private var discardJob: Job? = null
+
+    /**
+     * Ends the farewell of a discarded recording right now. Whoever throws one away and presses the mic
+     * again wants the next recording, not the rest of an animation; that press used to do nothing at all.
+     */
+    private fun endDiscard() {
+        if (!discardingBar) return
+        discardJob?.cancel()
+        discardJob = null
+        discardingBar = false
+        setPushToTalk(discard = DiscardMotion.NONE)
+        if (_state.value is UiState.Recording) _state.value = UiState.Idle
+    }
+
+    /**
+     * Single entry point for the mic button: starts recording, or stops and transcribes. [target]
+     * selects where the finished text goes — the keyboard editor for the in-keyboard mic (default), or
+     * the accessibility-injected field for the floating button (issue #88). It is latched when a fresh
+     * recording starts, so the stop tap from the same source uses the same destination.
+     */
     fun onMicClick(context: Context, target: OutputTarget = OutputTarget.IME) {
-        // The bar is a leftover from a discard that is still animating — acting on it would stop a
-        // recording that no longer exists.
-        if (discardingBar) return
+        endDiscard()
         when (_state.value) {
             is UiState.Recording -> stopAndTranscribe(context)
             // Tapping the mic while transcribing or rewording aborts it (the button shows a stop icon,
@@ -1119,7 +1228,8 @@ object DictateController {
     /**
      * Opens the Dictate provider settings from the keyboard, used by the "fixable" errors (e.g. an
      * invalid or missing API key, roadmap 1.12). Launched as a new task since an IME has no activity of
-     * its own; clears the error afterwards so the Smartbar returns to normal. [addNew] lands on the
+     * its own; clears the error afterwards so the Smartbar returns to normal, unless it holds a recording
+     * that can be sent again once the setting is right ([UiState.Error.canResend]). [addNew] lands on the
      * add-a-provider list instead, for the keyboard's provider picker (issue #431).
      */
     fun openProviderSettings(context: Context, addNew: Boolean = false) {
@@ -1134,7 +1244,7 @@ object DictateController {
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             )
         }
-        clearError()
+        clearErrorUnlessResendable()
     }
 
     /**
@@ -1149,7 +1259,34 @@ object DictateController {
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             )
         }
+        clearErrorUnlessResendable()
+    }
+
+    /**
+     * Opens the page that sets rewording up, for someone who dictates without an online service and has just
+     * asked for something that needs one. Same new-task launch as [openProviderSettings].
+     *
+     * CLEAR_TASK on top of it, because without that the navigation library restarts the task itself, and does it
+     * on top of the home screen. The page closes when it is done, and that has to lead back to the text the user
+     * wanted reworded. If that text is in this very app, there is no task to clear: the page opens on top of it.
+     */
+    fun openRewordingSetup(context: Context) {
+        val onTop = FlorisAppActivity.isInFront
+        runCatching {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse("ui://florisboard/settings/dictate/rewording/setup"))
+                    .addCategory(Intent.CATEGORY_BROWSABLE)
+                    .putExtra(FlorisAppActivity.EXTRA_REWORDING_SETUP_ON_TOP, onTop)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .addFlags(if (onTop) 0 else Intent.FLAG_ACTIVITY_CLEAR_TASK),
+            )
+        }
         clearError()
+    }
+
+    /** [clearError] for a chip whose button was used, except one that still has a recording to send. */
+    private fun clearErrorUnlessResendable() {
+        if ((_state.value as? UiState.Error)?.canResend != true) clearError()
     }
 
     /**
@@ -1301,6 +1438,8 @@ object DictateController {
         // True when the local engine did the work (#354). Only a timeout reads differently for it:
         // "Request timed out" is a sentence about a server, and nothing was requested from one.
         onDevice: Boolean = false,
+        // The provider the failing one had stepped in for. The details then hold both answers, by name.
+        refusedBy: RefusedProvider? = null,
     ): UiState.Error {
         // Dictate Cloud running out of credit is checked first, and before the resend branches: it is
         // classified as QUOTA_EXCEEDED like every other provider's rate limit, but unlike those it is
@@ -1309,7 +1448,11 @@ object DictateController {
         val action = when {
             outOfCredit -> ErrorAction.TOP_UP
             canResend && e.kind in EXPORTABLE_ERROR_KINDS -> ErrorAction.SAVE_AUDIO
-            canResend && e.kind.isRetryable -> ErrorAction.RESEND
+            // A limit too: many are per minute, and after that the same recording goes through. So does it
+            // once another provider is picked. Without the button the recording was only to be found in the
+            // history, and nothing said so (#524).
+            canResend && (e.kind.isRetryable || e.kind == DictateApiException.Kind.QUOTA_EXCEEDED) ->
+                ErrorAction.RESEND
             // A model the key may not use is changed where the key is: the provider's settings.
             e.kind == DictateApiException.Kind.INVALID_API_KEY ||
                 e.kind == DictateApiException.Kind.MODEL_UNAVAILABLE -> ErrorAction.OPEN_SETTINGS
@@ -1320,9 +1463,19 @@ object DictateController {
         // goes into the detail popup, where there is room and where the raw provider text for a network
         // failure ("timeout") is next to useless on its own.
         val hint = suggestOnDevice && !outOfCredit
-        val retired = retiredModelError(context, e, stage)
+        // Asks about the active provider's model, which is not the one that failed once a fallback ran.
+        val retired = if (refusedBy == null) retiredModelError(context, e, stage) else null
+        val own = e.message?.takeIf { it.isNotBlank() }
+        val withoutText = promptWithoutTextNote(context, e)
         val detail = listOfNotNull(
-            e.message?.takeIf { it.isNotBlank() },
+            // Ahead of the technical line, which on its own sent people to the reasoning settings.
+            withoutText,
+            refusedBy?.let {
+                val answer = it.error.message?.takeIf { text -> text.isNotBlank() }
+                    ?: context.getString(errorMessageRes(it.error.kind, stage))
+                "${providerName(it.account)}: $answer"
+            },
+            own?.let { if (refusedBy != null) "${context.getString(R.string.dictate__fallback_title)}: $it" else it },
             retired?.second,
             defaultModelNote(context, stage, e.message),
         ).joinToString("\n\n").takeIf { it.isNotBlank() }
@@ -1330,6 +1483,7 @@ object DictateController {
             message = when {
                 outOfCredit -> context.getString(R.string.dictate__error_out_of_credit)
                 retired != null -> retired.first
+                withoutText != null -> context.getString(R.string.dictate__error_prompt_without_text)
                 hint -> context.getString(R.string.dictate__error_try_on_device)
                 onDevice && e.kind == DictateApiException.Kind.TIMEOUT ->
                     context.getString(R.string.dictate__error_timeout_on_device)
@@ -1337,6 +1491,7 @@ object DictateController {
             },
             kind = e.kind,
             action = action,
+            canResend = canResend && (action == ErrorAction.OPEN_SETTINGS || action == ErrorAction.TOP_UP),
             detail = if (hint) {
                 listOfNotNull(detail, context.getString(R.string.dictate__error_try_on_device_detail))
                     .joinToString("\n\n")
@@ -1399,7 +1554,7 @@ object DictateController {
      * cannot have it: recording, being sent or reworded, or still starting (audio focus, Bluetooth).
      */
     fun isBusyForRecognition(): Boolean =
-        _state.value is UiState.Recording ||
+        (_state.value is UiState.Recording && !discardingBar) ||
             _state.value is UiState.Transcribing ||
             _state.value is UiState.Rewording ||
             startJob?.isCompleted == false
@@ -1466,17 +1621,123 @@ object DictateController {
     /** Whether a usable recording is being kept for a one-tap resend (drives the retry affordances). */
     fun hasRetainedAudio(): Boolean = retained?.file?.let { it.exists() && it.length() > 0L } == true
 
-    /** Aborts an in-progress recording and returns to idle (cancel button / leaving the keyboard). */
-    fun cancelRecording(keepBarForMs: Long = 0L) {
+    /**
+     * Moves the running recording to the other microphone without stopping it, in every mode: text already
+     * typed into the field, the realtime session, the segments already transcribed and a continued
+     * recording's carried audio stay, what the old microphone caught stays in the file, and the counter
+     * does not restart. The choice is kept in `useBluetoothMic`, the existing setting, so it applies to the
+     * keyboard and to system voice input too; a headset that did not answer is not kept. Returns whether a
+     * swap began; the outcome comes through [micSwitched] and [micRoute].
+     *
+     * It is the handover of #411 started by the user, in the same order: the route is cleared, given
+     * [ROUTE_SETTLE_MS] to settle when it was Bluetooth, set up again, and the recorder swapped. It runs as
+     * [routeChangeJob], so a lost route or a reopen that arrives meanwhile is declined and a second tap is
+     * refused, and it does not count against [MAX_ROUTE_SWAPS]: a user's tap must not use up the budget for
+     * real failures. Not [cleanupAudioRouting], which would cancel this very job and drop the audio focus
+     * and the device watch.
+     *
+     * Refused outside a recording that is up (a start under way has no state of Recording yet), under
+     * push-to-talk (the finger is on the bubble), while the cancel bar fades out of a dictation that is
+     * already over, and while another swap or reopen owns the recorder.
+     */
+    fun swapMicUnderRecording(context: Context): Boolean {
+        val activeRecorder = recorder
+        if (activeRecorder == null || _state.value !is UiState.Recording || discardingBar ||
+            _pushToTalkPhase.value != PushToTalkPhase.NONE || routeSwapInFlight()
+        ) {
+            return false
+        }
+        val appContext = context.applicationContext
+        val from = _micRoute.value
+        val toBluetooth = !from.bluetoothActive
+        // A reopen still waiting out its settle time is moot: this swap opens the microphone anyway.
+        routeReopenJob?.cancel()
+        swapGeneration++
+        routeChangeJob = scope.launch {
+            val startedAt = SystemClock.elapsedRealtime()
+            // A stop, a cancel or a screen-off that began while this job was suspended has changed the
+            // state already, though the routing is only torn down once its own awaits are over.
+            fun stillThisRecording() = _state.value is UiState.Recording && recorder === activeRecorder
+            try {
+                if (from.bluetoothActive) {
+                    // Before the settle time, so the device watch does not take leaving Bluetooth for a lost route.
+                    btRouter?.deactivate()
+                    btRouter = null
+                    delay(ROUTE_SETTLE_MS)
+                    if (!stillThisRecording()) return@launch
+                }
+                // Leaving the headset always works, so it is kept at once. Moving to it is kept below, when it
+                // worked: a headset that does not answer would otherwise hold up every dictation after this one.
+                if (!toBluetooth) prefs.dictate.useBluetoothMic.set(false)
+                if (!stillThisRecording()) return@launch
+                // The wait for the SCO link (API 26-30) is a suspension point: a cancel arriving in it is
+                // the end of this job, not a failed route.
+                val source = try {
+                    setupBluetoothIfEnabled(appContext, wanted = toBluetooth)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                if (!stillThisRecording()) return@launch
+                val requested = _micRoute.value
+                val continued = when {
+                    source == null -> false
+                    !MicSwap.swapNeeded(from, requested) -> true
+                    else -> activeRecorder.swapSource(source)
+                }
+                // A stop that landed while the microphone was being opened has finalized this dictation already.
+                if (!stillThisRecording()) return@launch
+                // `swapSource` falls back to the old source without saying so: report what actually records.
+                val route = if (continued && source != null) {
+                    MicSwap.routeAfter(requested, source, activeRecorder.currentSource())
+                } else {
+                    requested
+                }
+                // Left on a phone microphone, the call route must not stay up: it would keep the system on the
+                // headset, and the device watch would take its removal for a lost route.
+                if (!route.bluetoothActive) {
+                    btRouter?.deactivate()
+                    btRouter = null
+                }
+                _micRoute.value = route
+                if (route.bluetoothActive) prefs.dictate.useBluetoothMic.set(true)
+                Log.i(
+                    LATENCY_LOG_TAG,
+                    "phase=micSwitch from=${MicSwitch.logSource(from)} to=${MicSwitch.logTarget(route)} " +
+                        "outcome=${if (continued) "continued" else "ended"} " +
+                        "phaseMs=${SystemClock.elapsedRealtime() - startedAt}",
+                )
+                if (continued) {
+                    _micSwitched.tryEmit(route)
+                } else {
+                    // No microphone left: end it as a lost route does, keeping everything captured so far.
+                    stopAndTranscribe(appContext)
+                }
+            } finally {
+                swapGeneration++
+            }
+        }
+        return true
+    }
+
+    /**
+     * Aborts an in-progress recording and returns to idle (cancel button / leaving the keyboard).
+     * [discard] is how the recording bar shows it, for the discards the user made there.
+     */
+    fun cancelRecording(discard: DiscardMotion = DiscardMotion.NONE) {
         pttStopPending = false
-        // A discard in flight keeps its flag; any other teardown clears everything.
-        setPushToTalk(
-            phase = PushToTalkPhase.NONE,
-            lockFlash = false,
-            discarding = keepBarForMs > 0L,
-        )
-        _cancelSlideProgress.value = 0f
-        _lockSlideProgress.value = 0f
+        // The bar has to be there for something to land in it, and with the system's animations off it would
+        // just stand still for that long.
+        val motion = discard.takeIf {
+            _state.value is UiState.Recording && !discardingBar && ValueAnimator.areAnimatorsEnabled()
+        } ?: DiscardMotion.NONE
+        discardJob?.cancel()
+        discardJob = null
+        // One emission from held to thrown: a state in between, neither held nor flying, would be a frame
+        // without the mic on screen.
+        // The slide stays where the finger took it, see [clearSlide].
+        setPushToTalk(phase = PushToTalkPhase.NONE, lockFlash = false, discard = motion)
         // Cancelled, not forgotten: until the job has finished unwinding it still counts as a start under
         // way, and [startRecording] waits for it (#147).
         startJob?.cancel()
@@ -1499,6 +1760,7 @@ object DictateController {
         _interimText.value = ""
         realtimeContext?.let { ctx -> runCatching { sink(ctx).clearDictationPreview(realtimeShown.toString()) } }
         realtimeShown.setLength(0)
+        previewUnseen = null
         realtimeTranscript.setLength(0)
         realtimeContext = null
         unregisterScreenOffReceiver()
@@ -1509,19 +1771,16 @@ object DictateController {
         // Cancelling a continued recording also throws away the carried-over interrupted segment.
         discardCarryOver()
         if (_state.value is UiState.Recording) {
-            if (keepBarForMs > 0L) {
+            if (motion != DiscardMotion.NONE) {
                 // Capture has already stopped; only the bar stays, so the mic being thrown has a bin to
                 // land in. Dropping straight to Idle made the target vanish mid-flight.
                 discardingBar = true
-                scope.launch {
-                    delay(keepBarForMs)
-                    discardingBar = false
-                    setPushToTalk(discarding = false)
-                    if (_state.value is UiState.Recording) _state.value = UiState.Idle
+                discardJob = scope.launch {
+                    delay(motion.barMs)
+                    endDiscard()
                 }
             } else {
                 discardingBar = false
-                setPushToTalk(discarding = false)
                 _state.value = UiState.Idle
             }
         }
@@ -1677,6 +1936,8 @@ object DictateController {
      * total; it is 0 for a normal recording.
      */
     private fun startRecording(context: Context, seedAccumulatedMs: Long = 0L) {
+        endDiscard()
+        if (!_pushToTalkPhase.value.fingerDown) clearSlide()
         if (_state.value is UiState.Recording) return
         // The state only turns to Recording at the very end of [startJob], after audio focus, Bluetooth SCO
         // and the realtime socket. A second start inside that window (a second tap on a mic that has not
@@ -1793,6 +2054,8 @@ object DictateController {
                 // Cancelled by [cancelRecording] rather than failed: the user ended the start, and that is
                 // not a failure to report back to them.
                 if (!isActive) return@launch
+                // The finger may still be on the mic, but there is nothing under it any more.
+                onPushToTalkTap()
                 _state.value = UiState.Error(
                     // Most common cause is the missing RECORD_AUDIO permission (granted in onboarding).
                     appContext.getString(R.string.dictate__error_recording_failed, t.message ?: ""),
@@ -2046,9 +2309,11 @@ object DictateController {
         // A realtime dictation falling back to batch: what the user took over of its preview (#421).
         handedOver: String = "",
         // The fallback provider this dictation was handed to because the active one could not be reached
-        // (#455). It runs exactly as if it were the active provider, with its own model, key and formats,
-        // and is never handed on again.
+        // (#455) or refused it (#524). It runs exactly as if it were the active provider, with its own model,
+        // key and formats, and is never handed on again.
         fallbackAccount: ProviderAccount? = null,
+        // The provider [fallbackAccount] takes over from, and what it said.
+        refusedBy: RefusedProvider? = null,
     ) {
         logLatency(latencyTrace, "transcribeEntered")
         val account = fallbackAccount ?: if (forceLocal) localTranscriptionAccount() else transcriptionAccount()
@@ -2140,6 +2405,8 @@ object DictateController {
             // The on-device model that offline fallback ran, for the history to name instead of the
             // provider that failed (#457). Null while the configured engine is the one answering.
             var fallbackModel: String? = null
+            // The provider a fallback has stepped in for, and why, for the notice and the error details.
+            var steppedInFor: RefusedProvider? = refusedBy
             // The file actually uploaded. Normally the original recording; the silence trimmer (#232) may
             // swap in a shorter copy, while history/retention/cleanup keep referencing the original audioFile.
             var uploadFile = audioFile
@@ -2183,7 +2450,18 @@ object DictateController {
                         // One VAD pass yields both the speech decision and the segment map for trimming.
                         val analysis = SpeechGate.analyze(appContext, audioFile)
                         logLatency(latencyTrace, "speechGateCompleted", gateStartedNanos)
-                        if (skipSilent && analysis != null && !analysis.hasSpeech) {
+                        val hasSpeech = analysis?.use {
+                            if (it.hasSpeech) {
+                                SpeechGate.writeTrimmedWav(
+                                    it,
+                                    File(appContext.cacheDir, TRIMMED_AUDIO_NAME),
+                                    TRIM_MAX_SILENCE_MS,
+                                    TRIM_KEEP_SILENCE_MS,
+                                )?.let { trimmed -> uploadFile = trimmed }
+                            }
+                            it.hasSpeech
+                        }
+                        if (skipSilent && hasSpeech == false) {
                             outcome = "noSpeech"
                             _state.value = UiState.Error(
                                 message = appContext.getString(R.string.dictate__no_speech_detected),
@@ -2191,14 +2469,6 @@ object DictateController {
                                 neutral = true, // informational, not a failure → white/themed, not red
                             )
                             return@launch // audio is dropped by the finally block
-                        }
-                        if (analysis != null && analysis.hasSpeech) {
-                            SpeechGate.writeTrimmedWav(
-                                analysis,
-                                File(appContext.cacheDir, TRIMMED_AUDIO_NAME),
-                                TRIM_MAX_SILENCE_MS,
-                                TRIM_KEEP_SILENCE_MS,
-                            )?.let { uploadFile = it }
                         }
                     } else {
                         // Gate only: the cheaper early-exit check (returns as soon as the first speech closes).
@@ -2266,16 +2536,19 @@ object DictateController {
                 // Pack it for the wire (issue #281). Recording stays WAV — the raw PCM is what feeds
                 // realtime, the silence gate and Smart Turn — but WAV is 32 kB per second, so a 25 MB
                 // provider limit arrives after 13½ minutes and a 14-minute dictation is simply refused.
-                // Skipped where WAV is the point (chat-audio only accepts wav/mp3), where nothing is
-                // uploaded (on-device), and for picked files, which are the user's own and stay untouched.
+                // Skipped where WAV is the point (chat-audio only accepts wav/mp3) and where nothing is
+                // uploaded (on-device). Picked files are the user's own and stay untouched, unless they are
+                // certain to be refused for their size (#537): speech at our bitrate is usually much smaller.
+                val uploadLimit = ProviderRegistry.maxUploadBytes(preset.id)
+                val picked = source == DictateHistorySource.IMPORT
                 if (!chatAudio &&
                     preset.transcriptionApi != TranscriptionApi.LOCAL_ONDEVICE &&
-                    source != DictateHistorySource.IMPORT &&
-                    shouldPack(
-                        uploadFile.length(), ProviderRegistry.maxUploadBytes(preset.id), preset.acceptedAudioContainersFor(model),
-                    )
+                    (!picked || (uploadLimit > 0L && uploadFile.length() > uploadLimit)) &&
+                    shouldPack(uploadFile.length(), uploadLimit, preset.acceptedAudioContainersFor(model))
                 ) {
-                    val packed = AudioEncode.toM4a(uploadFile, File(appContext.cacheDir, PACKED_AUDIO_NAME))
+                    val target = File(appContext.cacheDir, PACKED_AUDIO_NAME)
+                    val packed =
+                        if (picked) AudioEncode.transcodeToM4a(uploadFile, target) else AudioEncode.toM4a(uploadFile, target)
                     if (packed != null) {
                         packedFrom = uploadFile
                         // The on-device fallback below wants PCM, not a re-decode of what we just encoded.
@@ -2301,13 +2574,13 @@ object DictateController {
                         logLatency(latencyTrace, "audioConverted")
                     }
                 }
+                // Null for "detect" so the provider auto-detects; otherwise the chosen code.
+                val pinnedLanguage = prefs.dictate.activeInputLanguage.get().takeIf { it != DictateLanguages.DETECT }
                 val request = TranscriptionRequest(
                     audioFile = uploadFile,
                     model = model,
-                    // Null for "detect" so the provider auto-detects; otherwise the chosen code. For the
-                    // chat-audio path the language goes into the instruction (readable name) instead.
-                    language = if (chatAudio) null else prefs.dictate.activeInputLanguage.get()
-                        .takeIf { it != DictateLanguages.DETECT },
+                    // For the chat-audio path the language goes into the instruction (readable name) instead.
+                    language = if (chatAudio) null else pinnedLanguage,
                     // Auto-detect on a model that hints a list of languages: name the user's own instead
                     // of detecting from the whole world (#99). Everything else ignores this.
                     expectedLanguages = if (chatAudio) emptyList() else expectedLanguages(),
@@ -2333,7 +2606,7 @@ object DictateController {
                     ).transcribe(request)
                 } else {
                     try {
-                        OpenAiCompatibleClient.from(
+                        val client = OpenAiCompatibleClient.from(
                             preset, apiKey,
                             baseUrlOverride = baseUrlOverrideFor(account),
                             proxy = prefs.dictate.dictateProxyConfig(),
@@ -2342,34 +2615,25 @@ object DictateController {
                             trustUserCerts = account.trustUserCerts,
                             clientCertAlias = account.clientCertAlias,
                             timeoutSeconds = prefs.dictate.requestTimeout.get().toLong(),
-                            handOverUnreachable = fallbackId != null,
-                        ).transcribe(
-                            request,
-                            onRetry = { attempt -> setTranscribing(attempt, via = via) },
+                            fallbackWaiting = fallbackId != null,
                         )
+                        val onRetry = { attempt: Int -> setTranscribing(attempt, via = via) }
+                        try {
+                            client.transcribe(request, onRetry = onRetry)
+                        } catch (e: DictateApiException) {
+                            // A provider that will not take the m4a gets the WAV instead (#281). Three of the
+                            // supported providers were added after recording became WAV and have never been
+                            // sent anything else, so this costs one wasted request rather than a broken
+                            // provider — and only ever runs for one that actually rejected the format.
+                            val wav = packedFrom?.takeIf { e.kind == DictateApiException.Kind.FORMAT_NOT_SUPPORTED }
+                                ?: throw e
+                            client.transcribe(request.copy(audioFile = wav), onRetry = onRetry)
+                        }
                     } catch (e: DictateApiException) {
-                        // A provider that will not take the m4a gets the WAV instead (#281). Three of the
-                        // supported providers were added after recording became WAV and have never been
-                        // sent anything else, so this costs one wasted request rather than a broken
-                        // provider — and only ever runs for one that actually rejected the format.
-                        if (packedFrom != null && e.kind == DictateApiException.Kind.FORMAT_NOT_SUPPORTED) {
-                            OpenAiCompatibleClient.from(
-                                preset, apiKey,
-                                baseUrlOverride = baseUrlOverrideFor(account),
-                                proxy = prefs.dictate.dictateProxyConfig(),
-                                useChatAudio = chatAudio,
-                                trustUserCerts = account.trustUserCerts,
-                                clientCertAlias = account.clientCertAlias,
-                                timeoutSeconds = prefs.dictate.requestTimeout.get().toLong(),
-                                handOverUnreachable = fallbackId != null,
-                            ).transcribe(
-                                request.copy(audioFile = packedFrom!!),
-                                onRetry = { attempt -> setTranscribing(attempt, via = via) },
-                            )
-                        } else {
-                        // Another provider takes over a server that could not be reached at all (#455). It
-                        // gets the recording as it was, not this provider's packed or sped-up copy, and runs
-                        // through this same path from the top, so its own model, formats and limits apply.
+                        // Another provider takes over from one that could not be reached (#455) or that refused
+                        // (#524). It gets the recording as it was, not this provider's packed or sped-up copy,
+                        // and runs through this same path from the top, so its own model, formats and limits
+                        // apply.
                         if (fallbackId != null && fallbackId != ProviderRegistry.LOCAL.id &&
                             TranscriptionFallback.takesOver(fallbackId, e)
                         ) {
@@ -2378,7 +2642,8 @@ object DictateController {
                             }
                         }
                         // Offline fallback (#104): the cloud call failed because we're offline (after its
-                        // retries) — transcribe on-device with the downloaded model instead of erroring.
+                        // retries), or was refused — transcribe on-device with the downloaded model instead
+                        // of erroring.
                         val fallback = (if (fallbackId == ProviderRegistry.LOCAL.id) localFallbackProvider(appContext, e) else null)
                             ?: throw e
                         LocalTranscriptionProvider.setIdleUnloadMillis(
@@ -2392,10 +2657,13 @@ object DictateController {
                         // would be advice to do the thing that just ran out of time (#354).
                         ranOnDevice = true
                         fallbackModel = fallback.model
+                        steppedInFor = RefusedProvider(account, e)
+                        Log.i(LATENCY_LOG_TAG, "phase=fallback to=local kind=${e.kind} http=${e.httpStatus}")
+                        // The language as a field of its own: a single-call request carries it in its
+                        // instruction, which the engine on the phone does not read.
                         fallback.provider.transcribe(
-                            localFallbackFile?.let { request.copy(audioFile = it) } ?: request,
+                            request.copy(audioFile = localFallbackFile ?: uploadFile, language = pinnedLanguage),
                         )
-                        }
                     }
                 }
                 logLatency(latencyTrace, "providerCompleted", providerStartedNanos)
@@ -2404,8 +2672,15 @@ object DictateController {
                 // "This sentence has capitalization and punctuation."). If the result is just that prompt
                 // echoed, treat it as no speech and drop it instead of dumping the prompt into the field.
                 // Skipped for the chat-audio path, whose prompt is an instruction, not a Whisper style hint.
-                if (!chatAudio && DictatePromptDefaults.looksLikeStylePromptEcho(result.text, transcriptionStyleBasePrompt(prefs))) {
-                    outcome = "promptEcho"
+                //
+                // An empty transcript is the same answer without the echo, and used to end as a success: the
+                // floating button showed its tick, nothing was written, and the history had no trace of it
+                // (#448). Not when the user took over the live preview: then the words are in the field.
+                val nothingHeard = result.text.isBlank() && handedOver.isEmpty()
+                if (nothingHeard ||
+                    !chatAudio && DictatePromptDefaults.looksLikeStylePromptEcho(result.text, transcriptionStyleBasePrompt(prefs))
+                ) {
+                    outcome = if (nothingHeard) "noSpeech" else "promptEcho"
                     // Nothing was said, so nothing failed: take the placeholder (#358) back out rather
                     // than leaving a red row offering to re-transcribe silence.
                     pendingHistoryId?.let { DictateHistoryStore.deleteById(appContext, it) }
@@ -2434,10 +2709,12 @@ object DictateController {
                     result.text,
                     recordedSeconds,
                     live,
-                    alreadyFormatted = chatAudio,
+                    // The single call formats while it transcribes; the engine on the phone only transcribes.
+                    alreadyFormatted = chatAudio && fallbackModel == null,
                     capture = capture,
                     latencyTrace = latencyTrace,
                     handedOver = handedOver,
+                    endNotice = steppedInFor?.let { fallbackNotice(appContext, it) },
                 )
                 logLatency(latencyTrace, "finalizeCompleted", finalizeStartedNanos)
                 outcome = "success"
@@ -2450,15 +2727,15 @@ object DictateController {
                 outcome = "cancelled"
                 throw c
             } catch (h: FallbackHandOver) {
-                // The active provider could not be reached and another one takes this dictation (#455). Not
+                // The active provider could not do it and another one takes this dictation (#455). Not
                 // an error and not the end of the dictation: the same wait goes on (the bar keeps its clock),
                 // the history row this attempt opened is continued rather than left behind as a failure, and
                 // a live prompt still applies. The new attempt waits for this one to finish its cleanup,
                 // which deletes scratch files whose names the new one is about to use.
-                outcome = "fallback"
+                outcome = OUTCOME_HANDED_OVER
                 Log.i(
                     LATENCY_LOG_TAG,
-                    "phase=fallback to=${presetFor(h.account).id} kind=${h.error.kind} " +
+                    "phase=fallback to=${presetFor(h.account).id} kind=${h.error.kind} http=${h.error.httpStatus} " +
                         "cause=${h.error.cause?.javaClass?.simpleName}",
                 )
                 livePromptArmed = live
@@ -2467,7 +2744,7 @@ object DictateController {
                     appContext, h.audio, recordedSeconds, gate = false,
                     isReplay = isReplay, source = source, replayHistoryId = replayHistoryId,
                     adoptHistoryId = pendingHistoryId, latencyTrace = latencyTrace, handedOver = handedOver,
-                    fallbackAccount = h.account,
+                    fallbackAccount = h.account, refusedBy = RefusedProvider(account, h.error),
                 )
             } catch (e: DictateApiException) {
                 outcome = "apiError"
@@ -2500,6 +2777,8 @@ object DictateController {
                     suggestOnDevice = !ranOnDevice && shouldSuggestOnDevice(appContext, e.kind, preset),
                     stage = stage,
                     onDevice = ranOnDevice,
+                    // Only while transcribing: a rewording that failed afterwards is a story of its own.
+                    refusedBy = steppedInFor?.takeIf { stage == Stage.TRANSCRIPTION },
                 )
             } catch (t: Throwable) {
                 outcome = "unexpectedError"
@@ -2547,7 +2826,9 @@ object DictateController {
                 // System voice input (#67): hand the terminal outcome back to the RecognitionService so it
                 // delivers results / an error to the calling app. One hook covers every path (success,
                 // no-speech, prompt-echo, API/unexpected error) since `outcome` is set before each return.
-                if (outputTarget == OutputTarget.RECOGNITION_SERVICE) {
+                // Except a hand-over: that is not the end, and reporting it as one told the calling app
+                // "client error" and closed the session the fallback was still working for.
+                if (outputTarget == OutputTarget.RECOGNITION_SERVICE && outcome != OUTCOME_HANDED_OVER) {
                     dev.patrickgold.florisboard.dictate.recognition.RecognitionBridge.completeOutcome(outcome)
                 }
                 logLatency(latencyTrace, "terminal:$outcome")
@@ -2597,15 +2878,10 @@ object DictateController {
         val wantsLive = live || spokenCommand != null
         val blocker = if (wantsLive) currentRewordingBlocker() else null
         val isLive = wantsLive && blocker == null
-        if (blocker != null) {
-            swallowedRewording = DictateApiException(
-                if (blocker == RewordingBlocker.NO_KEY) {
-                    DictateApiException.Kind.INVALID_API_KEY
-                } else {
-                    DictateApiException.Kind.UNKNOWN
-                },
-                rewordingBlockedMessage(appContext, blocker),
-            )
+        when (blocker) {
+            null -> Unit
+            RewordingBlocker.NO_KEY -> swallowedRewording = RewordingNotSetUpException()
+            RewordingBlocker.NO_MODEL -> swallowedRewording = noRewordingModel(appContext)
         }
         val text = TranscriptHandover.continuation(handedOver, rawText)
         val finalText = if (isLive) {
@@ -2623,7 +2899,7 @@ object DictateController {
             // after the stop is what UiState.Rewording is for, and the Smartbar already says it.
             _state.value = UiState.Rewording(appContext.getString(R.string.dictate__status_rewording))
             val selection = sink(appContext).selectedText().takeIf { it.isNotEmpty() }
-            requestReword(spokenCommand ?: text, selection)
+            requestReword(spokenCommand ?: text, selection, live = true)
         } else {
             // Normal dictation: auto-formatting + auto-apply prompts, then the prompts the user queued by
             // tapping the prompt row while recording, in tap order; then commit. [alreadyFormatted] skips
@@ -2777,6 +3053,7 @@ object DictateController {
         rememberLastDictation(appContext, dictated)
         lastDictationLead = lead
         lastDictationTrail = trail
+        previewUnseen = null
         // For the next dictation to put the stop back (#468), and only where it can: the field ends in this
         // one, and not in a mark of its own, which a mapping may have written. Not inside a sentence that
         // goes on behind the cursor (#476), where no stop belongs.
@@ -2892,6 +3169,8 @@ object DictateController {
      */
     private fun openRealtimeSession(appContext: Context): ((ByteArray, Int) -> Unit)? {
         realtimeHidden = false
+        previewSeen = false
+        previewUnseen = null
         // System voice input (#67) always records in plain batch mode — the RecognitionService callback
         // returns one final result, so there's no realtime streaming/composing to wire up here.
         if (outputTarget == OutputTarget.RECOGNITION_SERVICE) return null
@@ -2992,18 +3271,7 @@ object DictateController {
             // it (#421). Waiting loses nothing: the next update brings the whole transcript again. A
             // selection from before the first word is the opposite — dictating over it is the point.
             if (realtimeShown.isNotEmpty() && outSink.selectedText().isNotEmpty()) return
-            handOverIfEdited(outSink)
-            val own = TranscriptHandover.continuation(realtimeHandedOver, full)
-            // The seam — separator, first letter, end — is settled before the first word goes in (#443,
-            // #476) and then travels with the preview, so the finalize replaces like with like, and a
-            // provider revising its first word cannot make the capital come and go.
-            if (realtimeShown.isEmpty()) dictationSeam = seamFor(appContext, own)
-            val body = dictationSeam.body(own)
-            val shown = if (own.isEmpty()) "" else dictationSeam.lead + body + dictationSeam.trail(body)
-            runCatching { outSink.setDictationPreview(shown, realtimeShown.toString()) }
-            realtimeShown.setLength(0)
-            realtimeShown.append(shown)
-            realtimeShownTranscript = full
+            writePreview(appContext, outSink, full)
         }
         // Read once for the whole session rather than per piece, so a subtype switch mid-dictation cannot
         // leave one transcript joined by two different conventions.
@@ -3285,6 +3553,8 @@ object DictateController {
         // hidden-preview mode belongs to realtime alone, and the two are mutually exclusive (see
         // [isSegmentedMode]).
         realtimeHidden = false
+        previewSeen = false
+        previewUnseen = null
         // Reuse the realtime shown-text context so the existing cancel/interrupt cleanup clears the preview.
         realtimeContext = appContext
         realtimeCancelled = false
@@ -3303,6 +3573,7 @@ object DictateController {
         segmentStopped = false
         segmentFallbackEngine = null
         segmentAnsweredAsConfigured = false
+        segmentRefusedBy = null
         segmentIncomplete = false
         segmentAbandoned = false
         segmentFailureKind = null
@@ -3371,11 +3642,11 @@ object DictateController {
      * Outside long-form it aborts the whole recording ([cancelRecording]). Used by the Smartbar, the legacy
      * layout and the floating button's × (#460), so every cancel button behaves the same.
      */
-    fun cancelOrDiscardSegment(context: Context) {
+    fun cancelOrDiscardSegment(context: Context, discard: DiscardMotion = DiscardMotion.NONE) {
         if (segmentedActive && _state.value is UiState.Recording) {
             stopSegmentedAndFinalize(context, discardFinal = true)
-        } else {
-            cancelRecording()
+        } else if (!discardingBar) {
+            cancelRecording(discard)
         }
     }
 
@@ -3503,20 +3774,9 @@ object DictateController {
                         _interimText.value = realtimeTranscript.toString()
                         continue
                     }
-                    val outSink = sink(appContext)
                     // Segments never revise each other, so edited ones simply stay the user's, and the
                     // preview starts afresh at the cursor with this one (#421).
-                    handOverIfEdited(outSink)
-                    val own = TranscriptHandover.continuation(realtimeHandedOver, realtimeTranscript.toString())
-                    val prev = realtimeShown.toString()
-                    // The first segment is the one that meets the field's own text (#443, #476).
-                    if (prev.isEmpty()) dictationSeam = seamFor(appContext, own)
-                    val body = dictationSeam.body(own)
-                    val full = dictationSeam.lead + body + dictationSeam.trail(body)
-                    runCatching { outSink.setDictationPreview(full, prev) }
-                    realtimeShown.setLength(0)
-                    realtimeShown.append(full)
-                    realtimeShownTranscript = realtimeTranscript.toString()
+                    writePreview(appContext, sink(appContext), realtimeTranscript.toString())
                 }
             }
             segmentInFlightCount--
@@ -3547,6 +3807,7 @@ object DictateController {
         val audioFiles = segmentAudioFiles.toSortedMap().values.filter { it.exists() && it.length() > 0L }
         val fallbackEngine = segmentFallbackEngine
         val partlyAsConfigured = segmentAnsweredAsConfigured
+        val refusedBy = segmentRefusedBy
         resetSegmentedState()
         // A gap keeps the whole recording, retention or not: the text that came through is in the field, and
         // the recording is the only way to the part that did not. A name of its own, because the resend chip
@@ -3572,7 +3833,16 @@ object DictateController {
                 return
             }
             mergedWav?.delete()
-            _state.value = UiState.Idle
+            // Every segment came back empty, which is not a success either (#448).
+            _state.value = if (handedOver.isEmpty()) {
+                UiState.Error(
+                    message = appContext.getString(R.string.dictate__no_speech_detected),
+                    action = ErrorAction.NONE,
+                    neutral = true,
+                )
+            } else {
+                UiState.Idle
+            }
             return
         }
         // Text with a gap in it ends on a notice instead of the plain end, and its entry keeps the recording so
@@ -3587,7 +3857,9 @@ object DictateController {
                 // A stop is the user's own decision and reads like the single-shot stop; a failure does not.
                 neutral = abandoned,
             )
-        } else null
+        } else {
+            refusedBy?.let { fallbackNotice(appContext, it) }
+        }
         val capture = HistoryCapture(
             audioFile = mergedWav, // the merged segment audio, or null when retention is off and nothing is missing
             engine = fallbackEngine?.let { configured.fellBackTo(it, partly = partlyAsConfigured) } ?: configured,
@@ -3653,7 +3925,7 @@ object DictateController {
      * the dedicated STT endpoint (never the multimodal chat path, which would format), with the offline
      * on-device fallback. Returns null on failure (the segment is dropped, keeping the sequence contiguous).
      *
-     * [fallbackAccount] is the provider a segment goes to when the active one could not be reached (#455):
+     * [fallbackAccount] is the provider a segment goes to when the active one could not do it (#455):
      * each segment asks the active provider first, so a server that comes back mid-dictation is used again.
      */
     private suspend fun transcribeSegmentRaw(
@@ -3724,7 +3996,7 @@ object DictateController {
             } else {
                 if (apiKey.isBlank() && requiresKey(account)) return null
                 try {
-                    OpenAiCompatibleClient.from(
+                    val client = OpenAiCompatibleClient.from(
                         preset, apiKey,
                         baseUrlOverride = baseUrlOverrideFor(account),
                         proxy = prefs.dictate.dictateProxyConfig(),
@@ -3732,39 +4004,38 @@ object DictateController {
                         trustUserCerts = account.trustUserCerts,
                         clientCertAlias = account.clientCertAlias,
                         timeoutSeconds = prefs.dictate.requestTimeout.get().toLong(),
-                        handOverUnreachable = fallbackId != null,
-                    ).transcribe(request)
-                } catch (e: DictateApiException) {
-                    // A provider that will not take the m4a gets the WAV instead (#281); everything else
-                    // falls through to the fallback as before.
-                    if (packed != null && e.kind == DictateApiException.Kind.FORMAT_NOT_SUPPORTED) {
-                        OpenAiCompatibleClient.from(
-                            preset, apiKey,
-                            baseUrlOverride = baseUrlOverrideFor(account),
-                            proxy = prefs.dictate.dictateProxyConfig(),
-                            useChatAudio = false,
-                            trustUserCerts = account.trustUserCerts,
-                            clientCertAlias = account.clientCertAlias,
-                            timeoutSeconds = prefs.dictate.requestTimeout.get().toLong(),
-                            handOverUnreachable = fallbackId != null,
-                        ).transcribe(request.copy(audioFile = toUpload))
-                    } else {
-                        // Another provider takes a segment the active one could not even be reached for (#455),
-                        // from the segment as recorded, with its own model and formats.
-                        if (fallbackId != null && fallbackId != ProviderRegistry.LOCAL.id &&
-                            TranscriptionFallback.takesOver(fallbackId, e)
-                        ) {
-                            val other = prefs.dictate.providerAccounts.get().getOrEmpty(fallbackId)
-                            Log.i(LATENCY_LOG_TAG, "phase=fallback segment to=${presetFor(other).id} kind=${e.kind}")
-                            return transcribeSegmentRaw(appContext, wav, continuity, fallbackAccount = other)
-                                ?.let { SegmentText(it.text, historyEngineOf(appContext, other)) }
-                        }
-                        val fallback = (if (fallbackId == ProviderRegistry.LOCAL.id) localFallbackProvider(appContext, e) else null)
-                            ?: throw e
-                        fallbackEngine = onDeviceHistoryEngine(fallback.model)
-                        // On-device gets the segment as recorded, never the sped-up copy (#272).
-                        fallback.provider.transcribe(if (spedUp != null) request.copy(audioFile = wav) else request)
+                        fallbackWaiting = fallbackId != null,
+                    )
+                    try {
+                        client.transcribe(request)
+                    } catch (e: DictateApiException) {
+                        // A provider that will not take the m4a gets the WAV instead (#281); everything else
+                        // falls through to the fallback, and so does a refusal of the WAV.
+                        if (packed == null || e.kind != DictateApiException.Kind.FORMAT_NOT_SUPPORTED) throw e
+                        client.transcribe(request.copy(audioFile = toUpload))
                     }
+                } catch (e: DictateApiException) {
+                    // Another provider takes a segment the active one could not be reached for (#455) or
+                    // refused (#524), from the segment as recorded, with its own model and formats.
+                    if (fallbackId != null && fallbackId != ProviderRegistry.LOCAL.id &&
+                        TranscriptionFallback.takesOver(fallbackId, e)
+                    ) {
+                        val other = prefs.dictate.providerAccounts.get().getOrEmpty(fallbackId)
+                        Log.i(
+                            LATENCY_LOG_TAG,
+                            "phase=fallback segment to=${presetFor(other).id} kind=${e.kind} http=${e.httpStatus}",
+                        )
+                        segmentRefusedBy = RefusedProvider(account, e)
+                        return transcribeSegmentRaw(appContext, wav, continuity, fallbackAccount = other)
+                            ?.let { SegmentText(it.text, historyEngineOf(appContext, other)) }
+                    }
+                    val fallback = (if (fallbackId == ProviderRegistry.LOCAL.id) localFallbackProvider(appContext, e) else null)
+                        ?: throw e
+                    Log.i(LATENCY_LOG_TAG, "phase=fallback segment to=local kind=${e.kind} http=${e.httpStatus}")
+                    fallbackEngine = onDeviceHistoryEngine(fallback.model)
+                    segmentRefusedBy = RefusedProvider(account, e)
+                    // On-device gets the segment as recorded, never the sped-up (#272) or packed copy.
+                    fallback.provider.transcribe(request.copy(audioFile = wav))
                 }
             }
             SegmentText(result.text, fallbackEngine)
@@ -3832,6 +4103,35 @@ object DictateController {
     }
 
     /**
+     * Shows [transcript], everything a running dictation has produced so far, as the live preview: the words
+     * of a stream (#128) and the segments of a long-form dictation (#170). What the user has taken over stays
+     * as it is ([handOverIfEdited]).
+     *
+     * Nothing where the field does not show its text (#525): the preview is a series of corrections to what
+     * stands in the field, and in a terminal they come out as garbage. The words wait for the stop there and
+     * go in as one piece, as they do over the floating button.
+     */
+    private suspend fun writePreview(appContext: Context, outSink: DictationSink, transcript: String) {
+        handOverIfEdited(outSink)
+        if (previewUnseen != null || (realtimeShown.isEmpty() && !outSink.canShowPreview())) return
+        val own = TranscriptHandover.continuation(realtimeHandedOver, transcript)
+        // The seam — separator, first letter, end — is settled before the first word goes in (#443, #476) and
+        // then travels with the preview, so the finalize replaces like with like, and a provider revising its
+        // first word cannot make the capital come and go.
+        val starts = realtimeShown.isEmpty()
+        if (starts) dictationSeam = seamFor(appContext, own)
+        val body = dictationSeam.body(own)
+        val shown = if (own.isEmpty()) "" else dictationSeam.lead + body + dictationSeam.trail(body)
+        runCatching { outSink.setDictationPreview(shown, realtimeShown.toString()) }
+        realtimeShown.setLength(0)
+        realtimeShown.append(shown)
+        realtimeShownTranscript = transcript
+        // Asked at once and not with the next update: a long-form segment stands for many seconds, and one the
+        // user has corrected by then would pass for one the field never showed.
+        if (starts && shown.isNotEmpty()) previewSeen = runCatching { outSink.holdsPreview(shown) }.getOrDefault(true)
+    }
+
+    /**
      * Gives the live preview to the user if they have edited it (issue #421), and says whether it did.
      *
      * [realtimeShown] is what the dictation believes sits in front of the cursor, and every write is a
@@ -3842,10 +4142,17 @@ object DictateController {
      *
      * Cutting off the provider's revisions at that point is the price, and the right one: a revision of
      * text the user has already corrected by hand could only undo the correction.
+     *
+     * A field that has never shown the preview since its first word was not edited: it does not show its text
+     * at all ([previewUnseen]).
      */
     private fun handOverIfEdited(sink: DictationSink): Boolean {
         if (realtimeShown.isEmpty()) return false
-        if (runCatching { sink.holdsPreview(realtimeShown.toString()) }.getOrDefault(true)) return false
+        if (runCatching { sink.holdsPreview(realtimeShown.toString()) }.getOrDefault(true)) {
+            previewSeen = true
+            return false
+        }
+        if (!previewSeen) previewUnseen = realtimeShown.toString()
         realtimeHandedOver = realtimeShownTranscript
         realtimeShown.setLength(0)
         return true
@@ -3899,7 +4206,8 @@ object DictateController {
         val before = if (outputTarget == OutputTarget.OVERLAY) {
             withContext(Dispatchers.IO) { sink.textBeforeCursor(length) }
         } else {
-            sink.textBeforeCursor(length)
+            // The start of this very dictation, where the field took it without showing it (#525).
+            sink.textBeforeCursor(length).let { shown -> if (shown.isNullOrEmpty()) previewUnseen ?: shown else shown }
         }
         val after = if (outputTarget == OutputTarget.OVERLAY) {
             withContext(Dispatchers.IO) { sink.textAfterCursor(SEAM_CASE_CONTEXT) }
@@ -4291,6 +4599,7 @@ object DictateController {
         _interimText.value = ""
         realtimeContext?.let { ctx -> runCatching { sink(ctx).clearDictationPreview(realtimeShown.toString()) } }
         realtimeShown.setLength(0)
+        previewUnseen = null
         realtimeTranscript.setLength(0)
         realtimeContext = null
         unregisterScreenOffReceiver()
@@ -4987,17 +5296,26 @@ object DictateController {
 
         // Asked of what the provider needs, not of whether a key is stored: a keyless Ollama server or a
         // server of the user's own used to be refused here with "No API key set".
-        currentRewordingBlocker()?.let { blocker ->
-            _state.value = UiState.Error(
-                message = rewordingBlockedMessage(appContext, blocker),
-                kind = if (blocker == RewordingBlocker.NO_KEY) {
-                    DictateApiException.Kind.INVALID_API_KEY
+        when (currentRewordingBlocker()) {
+            null -> Unit
+            RewordingBlocker.NO_KEY -> {
+                val notice = rewordingNotSetUp(appContext)
+                // The floating button has no bar to offer the page on, only a toast, so it opens it outright.
+                if (outputTarget == OutputTarget.OVERLAY && notice.action == ErrorAction.SET_UP_REWORDING) {
+                    openRewordingSetup(appContext)
                 } else {
-                    DictateApiException.Kind.UNKNOWN
-                },
-                action = ErrorAction.OPEN_SETTINGS,
-            )
-            return
+                    _state.value = notice
+                }
+                return
+            }
+            RewordingBlocker.NO_MODEL -> {
+                _state.value = UiState.Error(
+                    message = noRewordingModelMessage(appContext),
+                    kind = DictateApiException.Kind.UNKNOWN,
+                    action = ErrorAction.OPEN_SETTINGS,
+                )
+                return
+            }
         }
 
         _state.value = UiState.Rewording(prompt.name ?: appContext.getString(R.string.dictate__status_rewording))
@@ -5100,11 +5418,16 @@ object DictateController {
         val failure = swallowedRewording ?: return false
         swallowedRewording = null
         if (outputTarget == OutputTarget.RECOGNITION_SERVICE) return false
+        if (failure is RewordingNotSetUpException) {
+            _state.value = rewordingNotSetUp(context).copy(neutral = true)
+            return true
+        }
         _state.value = UiState.Error(
             message = context.getString(R.string.dictate__notice_rewording_failed),
             kind = (failure as? DictateApiException)?.kind,
             action = ErrorAction.NONE,
-            detail = failure.message?.takeIf { it.isNotBlank() },
+            detail = listOfNotNull(promptWithoutTextNote(context, failure), failure.message)
+                .joinToString("\n\n").takeIf { it.isNotBlank() },
             neutral = true,
         )
         return true
@@ -5208,7 +5531,7 @@ object DictateController {
                 result += context.transcriptSeparatorBefore(result, snippet) + snippet
                 continue
             }
-            if (!canReword) { noteSkippedRewording(context); continue }
+            if (!canReword) { noteSkippedRewording(context, tapped = true); continue }
             _state.value = UiState.Rewording(p.name ?: context.getString(R.string.dictate__status_rewording))
             result = rewordOrKeep(result) {
                 requestReword(raw, if (p.requiresSelection) result else null, p.reasoning)
@@ -5305,14 +5628,45 @@ object DictateController {
      * legacy app's order, with the input framed as the user's text
      * ([DictatePromptDefaults.buildRewordingRequest]) — unframed, a dictated question got answered and a
      * dictated request carried out (#469). Returns the trimmed model output.
+     *
+     * [live] says the instruction was spoken. It only matters when the model answers with nothing because it
+     * got no text ([PromptWithoutText]).
      */
     private suspend fun requestReword(
         instruction: String,
         input: String?,
         reasoning: PromptReasoning = PromptReasoning.ACCOUNT,
+        live: Boolean = false,
     ): String {
         val content = DictatePromptDefaults.buildRewordingRequest(instruction, systemPrompt(), input)
-        return DictatePromptDefaults.stripTextTags(requestRewordRaw(content, reasoning))
+        val output = try {
+            requestRewordRaw(content, reasoning)
+        } catch (e: DictateApiException) {
+            throw if (e.isEmptyAnswer && input.isNullOrBlank()) PromptWithoutText(live, e) else e
+        }
+        return DictatePromptDefaults.stripTextTags(output)
+    }
+
+    /**
+     * A prompt went out without a text, and the model answered with nothing. That is the right answer to
+     * "Translate to English" with nothing to translate, and "reasoning only and no text" was the wrong thing to
+     * say about it: the user who reported it had tried two providers, four models and every reasoning setting
+     * (e-mail, 2026-12-27), while the one switch that mattered was the prompt's own.
+     *
+     * Told apart by the answer and not refused beforehand, because a prompt without a text is a normal request:
+     * "write a quote" and most live prompts need none, and the app cannot know which kind an instruction is.
+     */
+    private class PromptWithoutText(val live: Boolean, answer: DictateApiException) :
+        DictateApiException(answer.kind, answer.message, answer, isEmptyAnswer = true)
+
+    /** What to do about a [PromptWithoutText], for the error details; null for every other failure. */
+    private fun promptWithoutTextNote(context: Context, failure: Throwable): String? = when {
+        failure !is PromptWithoutText -> null
+        failure.live -> context.getString(R.string.dictate__error_live_prompt_without_text_detail)
+        else -> context.getString(
+            R.string.dictate__error_prompt_without_text_detail,
+            context.getString(R.string.dictate__prompt_requires_selection_title),
+        )
     }
 
     /**
@@ -5433,25 +5787,18 @@ object DictateController {
         prefs.dictate.providerAccounts.get().getOrEmpty(ProviderRegistry.LOCAL.id)
 
     /**
-     * The transcription model to run for [account], resolving the on-device special case: the local
-     * provider holds two picks (#233), and if the user only installed a streaming model, batch paths —
-     * real-time off, long-form, the floating button — must use that one instead of failing with
-     * "no model downloaded".
+     * The transcription model to run for [account], which on the phone itself is one of two picks:
+     * [LocalModelManager.inUse].
      */
     private fun transcriptionModelFor(
         context: Context,
         account: ProviderAccount,
         preset: ProviderPreset,
         fallback: String = "",
-    ): String {
-        val chosen = account.transcriptionModel.takeIf { it.isNotBlank() }
-            ?: preset.defaultTranscriptionModel
-            ?: fallback
-        if (preset.transcriptionApi != TranscriptionApi.LOCAL_ONDEVICE) return chosen
-        if (chosen.isNotBlank() && LocalModelManager.isInstalled(context, chosen)) return chosen
-        return account.realtimeModel.takeIf {
-            it.isNotBlank() && LocalModelManager.isInstalled(context, it)
-        } ?: chosen
+    ): String = if (preset.transcriptionApi == TranscriptionApi.LOCAL_ONDEVICE) {
+        LocalModelManager.inUse(context, account)
+    } else {
+        account.transcriptionModel.takeIf { it.isNotBlank() } ?: preset.defaultTranscriptionModel ?: fallback
     }
 
     /** The active rewording provider's stored credentials (keyring). */
@@ -5474,28 +5821,51 @@ object DictateController {
 
     /**
      * Records why an automatic step was skipped, for the notice after the commit ([reportSwallowedRewording]).
-     * Only a missing model is worth it: a missing key has always been silent here, while a server that has
-     * no model chosen otherwise just stops reworking with nothing to say why.
+     * A missing model is always worth it: a server that has no model chosen otherwise just stops reworking with
+     * nothing to say why. A missing key has always been silent here, except for a prompt the user [tapped]
+     * during the recording, which they are now looking for in the text.
      */
-    private fun noteSkippedRewording(context: Context) {
-        val blocker = currentRewordingBlocker() ?: return
-        if (blocker != RewordingBlocker.NO_MODEL || swallowedRewording != null) return
-        swallowedRewording = DictateApiException(
-            DictateApiException.Kind.UNKNOWN, rewordingBlockedMessage(context, blocker),
+    private fun noteSkippedRewording(context: Context, tapped: Boolean = false) {
+        if (swallowedRewording != null) return
+        when (currentRewordingBlocker()) {
+            RewordingBlocker.NO_MODEL -> swallowedRewording = noRewordingModel(context)
+            RewordingBlocker.NO_KEY -> if (tapped) swallowedRewording = RewordingNotSetUpException()
+            null -> Unit
+        }
+    }
+
+    /** Marks a rewording the user asked for that has nothing to run on yet, see [rewordingNotSetUp]. */
+    private class RewordingNotSetUpException : Exception()
+
+    /**
+     * What a prompt answers with while rewording has nothing to run on.
+     *
+     * For someone who set the app up with the model on their phone nothing is wrong: dictation works, and a
+     * prompt is simply the first thing that needs an online service. It used to say "No API key set" in red and
+     * open the list of providers, which means something only to whoever has one already. A credit account that is
+     * gone keeps its own answer: that was set up, and stopped working.
+     */
+    private fun rewordingNotSetUp(context: Context): UiState.Error {
+        val account = rewordingAccount()
+        if (account.providerId == ProviderRegistry.CLOUD.id) return missingCredentialError(context, account)
+        return UiState.Error(
+            message = context.getString(R.string.dictate__rewording_needs_online),
+            action = ErrorAction.SET_UP_REWORDING,
+            neutral = true,
         )
     }
 
-    /** The one-line reason for [blocker], naming the provider when the model is what is missing. */
-    private fun rewordingBlockedMessage(context: Context, blocker: RewordingBlocker): String = when (blocker) {
-        RewordingBlocker.NO_KEY -> context.getString(R.string.dictate__error_no_api_key)
-        RewordingBlocker.NO_MODEL -> {
-            val account = rewordingAccount()
-            context.getString(
-                R.string.dictate__error_no_rewording_model,
-                account.displayName.ifBlank { presetFor(account).displayName },
-            )
-        }
+    /** The one-line message for a rewording provider without a model, naming the provider. */
+    private fun noRewordingModelMessage(context: Context): String {
+        val account = rewordingAccount()
+        return context.getString(
+            R.string.dictate__error_no_rewording_model,
+            account.displayName.ifBlank { presetFor(account).displayName },
+        )
     }
+
+    private fun noRewordingModel(context: Context) =
+        DictateApiException(DictateApiException.Kind.UNKNOWN, noRewordingModelMessage(context))
 
     private fun promptsDb(context: Context) = PromptsDatabaseHelper.getInstance(context)
 
@@ -5521,16 +5891,25 @@ object DictateController {
         am.requestAudioFocus(request)
     }
 
-    private suspend fun setupBluetoothIfEnabled(context: Context): Int {
+    private suspend fun setupBluetoothIfEnabled(
+        context: Context,
+        wanted: Boolean = prefs.dictate.useBluetoothMic.get(),
+    ): Int {
         // Non-Bluetooth path uses the user's chosen audio source (issue #62); Bluetooth SCO always needs
         // VOICE_COMMUNICATION. If BT is requested but can't be activated, fall back to the chosen source.
         val localSource = prefs.dictate.audioInputSource.get().resolve(context)
-        if (!prefs.dictate.useBluetoothMic.get()) {
+        if (!wanted) {
+            _micRoute.value = MicRoute(wantsBluetooth = false, bluetoothActive = false, deviceName = null)
             logAudioRoute("off", localSource)
             return localSource
         }
         val router = BluetoothMicRouter(context).also { btRouter = it }
         val activated = router.activate()
+        _micRoute.value = MicRoute(
+            wantsBluetooth = true,
+            bluetoothActive = activated,
+            deviceName = if (activated) router.activeDeviceName else null,
+        )
         val source = if (activated) MediaRecorder.AudioSource.VOICE_COMMUNICATION else localSource
         logAudioRoute(if (activated) "active" else "unavailable", source)
         return source
@@ -5550,15 +5929,29 @@ object DictateController {
      * Watches the input devices for as long as a recording runs, so a microphone that goes away
      * mid-sentence is answered instead of read until it stops producing anything (#411).
      *
-     * Only a **removal** is acted on, and only of the device this capture is actually routed to: a route
-     * change may rescue a dictation, never hijack one. A headset that connects while the user is already
-     * speaking is theirs to pick next time, not ours to switch to mid-sentence.
+     * Only a **removal** changes the route, and only of the device this capture is actually routed to: a
+     * route change may rescue a dictation, never hijack one. A headset that connects while the user is
+     * already speaking is theirs to pick next time, not ours to switch to mid-sentence. A Bluetooth input
+     * appearing does get one answer, [scheduleReopenForBluetoothInput], but it keeps the route as it is.
      */
     private fun registerInputDeviceWatch(appContext: Context) {
         if (deviceWatch != null) return
         val am = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        // A callback is told about the devices already present as soon as it is registered, and those are
+        // not news: a recording started with the headset connected must not be reopened for it.
+        val knownInputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_INPUTS) }
+            .getOrDefault(emptyArray())
+            .mapTo(mutableSetOf()) { it.id }
         val watch = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+                val arrived = addedDevices.filter { it.isSource && knownInputs.add(it.id) }
+                if (arrived.any { RouteReopen.isBluetoothScoInput(it.isSource, it.type) }) {
+                    scheduleReopenForBluetoothInput(appContext)
+                }
+            }
+
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                removedDevices.forEach { knownInputs.remove(it.id) }
                 val routed = recorder?.routedInputDeviceId()
                 val ours = removedDevices.any { device ->
                     device.isSource && (
@@ -5568,9 +5961,9 @@ object DictateController {
                             // routed to a Bluetooth headset via `setCommunicationDevice`, it kept reporting
                             // a built-in device (id 14) — and switching the headset off removed the SCO
                             // input under its own id (3714), which the id comparison therefore missed. So a
-                            // Bluetooth input going away counts whenever *we* asked for Bluetooth,
-                            // whatever the platform believes the route to be.
-                            (device.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO && btRouter != null)
+                            // Bluetooth input going away counts whenever *we* are on Bluetooth, whatever the
+                            // platform believes the route to be.
+                            (device.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO && _micRoute.value.bluetoothActive)
                         )
                 }
                 // Logged whether or not it matched: a headset that is switched off mid-dictation did not
@@ -5584,7 +5977,7 @@ object DictateController {
                             removedDevices.filter { it.isSource }.joinToString(",") { "${it.type}#${it.id}" },
                     )
                 }
-                if (ours) onCaptureRouteLost(appContext, "deviceRemoved")
+                if (ours) onCaptureRouteLost(appContext, ROUTE_LOST_REMOVED)
             }
         }
         runCatching { am.registerAudioDeviceCallback(watch, Handler(Looper.getMainLooper())) }
@@ -5608,10 +6001,19 @@ object DictateController {
      * removed, or the capture thread has been getting errors instead of frames for long enough to be sure.
      *
      * Reached from the capture thread as well as from the main one, so it does nothing but hop onto the
-     * main thread; everything that reads the recording's state happens in [handleCaptureRouteLost].
+     * main thread; everything that reads the recording's state happens in [handleCaptureRouteLost]. The
+     * generation is read here, on the thread that saw the loss, so a report that was made before a user's
+     * swap and only gets its turn on the main thread after it is dropped, not taken for the new microphone's.
      */
     private fun onCaptureRouteLost(appContext: Context, reason: String) {
-        scope.launch { handleCaptureRouteLost(appContext, reason) }
+        val generation = swapGeneration
+        scope.launch {
+            if (generation != swapGeneration) {
+                Log.i(LATENCY_LOG_TAG, "phase=routeLost reason=$reason declined=staleSwap")
+                return@launch
+            }
+            handleCaptureRouteLost(appContext, reason)
+        }
     }
 
     private fun handleCaptureRouteLost(appContext: Context, reason: String) {
@@ -5621,7 +6023,7 @@ object DictateController {
         val declined = when {
             _state.value !is UiState.Recording -> "notRecording"
             routeSwaps >= MAX_ROUTE_SWAPS -> "capped"
-            routeChangeJob?.isActive == true -> "inFlight"
+            routeChangeJob?.isActive == true || routeReopenSwapping -> "inFlight"
             recorder == null -> "noRecorder"
             else -> null
         }
@@ -5629,6 +6031,8 @@ object DictateController {
             Log.i(LATENCY_LOG_TAG, "phase=routeLost reason=$reason declined=$declined")
             return
         }
+        // A reopen still waiting out its settle time is moot: this handover opens the microphone anyway.
+        routeReopenJob?.cancel()
         // Note that "inFlight" above is also what keeps a handover already under way from being restarted:
         // cancelling one mid-acquisition would leave the capture parked on a recorder that is never
         // installed. A route that is still broken afterwards reports itself again, by which time this job
@@ -5653,9 +6057,25 @@ object DictateController {
             // Re-run the routing decision from scratch rather than assuming what is left: with the
             // Bluetooth headset gone this hands back the user's own local source, which is exactly the
             // route the dictation should continue on.
+            //
+            // A headset that is still there but delivers nothing is not asked again: closing and reopening its
+            // link is what an intercom announces as "call ended", and it put the dictation back at the start
+            // of the very wait that had just failed, up to MAX_ROUTE_SWAPS times (#448). The phone's own
+            // microphone takes over for the rest of this dictation. It cannot bridge the wait instead: both
+            // microphones share one hardware input, so opening it takes the headset's away (A55).
             btRouter?.deactivate()
             btRouter = null
-            val source = runCatching { setupBluetoothIfEnabled(appContext) }.getOrNull()
+            val source = try {
+                if (reason == ROUTE_LOST_REMOVED) {
+                    setupBluetoothIfEnabled(appContext)
+                } else {
+                    setupBluetoothIfEnabled(appContext, wanted = false)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
             val continued = source != null && activeRecorder.swapSource(source)
             if (continued) routeSwaps++
             // A handover is invisible by design — a short gap and the dictation goes on — which also makes
@@ -5678,7 +6098,76 @@ object DictateController {
         }
     }
 
+    /**
+     * A Bluetooth input appeared while the phone's own microphone is recording: open that microphone
+     * again, same source, after the platform has finished with it.
+     *
+     * Why (Galaxy S25, One UI 8.5): when a headset connects, the audio service opens a short-lived probe
+     * stream on its new input, and Samsung's capture preprocessing moves its microphone location to
+     * the headset for it. Nothing re-routes our `AudioRecord` — it stays on the built-in microphone, and
+     * its frames are not zeros, so the dead-route detector never fires — but, as far as the logs of a
+     * closed Samsung library can say, the preprocessing keeps the headset location after the probe
+     * closes, and the recording is suppressed to a flat line until a recorder is opened afresh, which
+     * resets it. Opening a fresh recorder is that reset.
+     *
+     * Not `setPreferredDevice`: the recording is already on the built-in microphone, so naming it again
+     * changes nothing the preprocessing looks at. Not [handleCaptureRouteLost]: the route has not been
+     * lost, so this keeps the route (no Bluetooth decision again), does not count against
+     * [MAX_ROUTE_SWAPS] — a headset that connects a few times must not use up the budget for real
+     * failures — and takes the source the recording is on, whichever the user picked. Only on phones of the
+     * maker it was seen on, see [RouteReopen.isAffectedMaker].
+     *
+     * The settle time is what makes it work: the probe is opened after the device is announced, and a
+     * recorder opened before it closes would be suppressed the same way. Events in a burst are one
+     * reopen. A pause is no reason to wait (the capture loop reads on, dropping the samples) and the
+     * recording stays paused.
+     */
+    private fun scheduleReopenForBluetoothInput(appContext: Context) {
+        if (!bluetoothInputReopenWanted()) return
+        // Restarts the wait; a swap already under way is not interrupted (see [bluetoothInputReopenWanted]).
+        routeReopenJob?.cancel()
+        routeReopenJob = scope.launch {
+            delay(ROUTE_SETTLE_MS)
+            val activeRecorder = recorder
+            if (activeRecorder == null || !bluetoothInputReopenWanted()) return@launch
+            val startedAt = SystemClock.elapsedRealtime()
+            val source = activeRecorder.currentSource()
+            routeReopenSwapping = true
+            val reopened = try {
+                activeRecorder.swapSource(source)
+            } finally {
+                routeReopenSwapping = false
+            }
+            Log.i(
+                LATENCY_LOG_TAG,
+                "phase=routeReopen reason=btInputAdded source=$source " +
+                    "outcome=${if (reopened) "ok" else "failed"} " +
+                    "phaseMs=${SystemClock.elapsedRealtime() - startedAt}",
+            )
+            if (reopened) return@launch
+            // No microphone could be acquired at all, so the capture would run on nothing. End it like the
+            // handover does, unless a stop got here first.
+            if (_state.value !is UiState.Recording || recorder !== activeRecorder) return@launch
+            stopAndTranscribe(appContext)
+        }
+    }
+
+    /** Whether the conditions for a reopen hold now; asked when the event arrives and again when the wait is over. */
+    private fun bluetoothInputReopenWanted(): Boolean = RouteReopen.shouldReopen(
+        affectedMaker = RouteReopen.isAffectedMaker(Build.MANUFACTURER),
+        recording = _state.value is UiState.Recording,
+        hasRecorder = recorder != null,
+        bluetoothActive = _micRoute.value.bluetoothActive,
+        swapInFlight = routeSwapInFlight(),
+    )
+
+    /** A handover, a user's swap or a reopen owns the recorder right now. */
+    private fun routeSwapInFlight(): Boolean = routeChangeJob?.isActive == true || routeReopenSwapping
+
     private fun cleanupAudioRouting() {
+        routeReopenJob?.cancel()
+        routeReopenJob = null
+        routeReopenSwapping = false
         routeChangeJob?.cancel()
         routeChangeJob = null
         unregisterInputDeviceWatch()
@@ -5786,7 +6275,7 @@ object DictateController {
 
     /**
      * A dictation on its way to the fallback provider (#455): thrown out of the provider call once the active
-     * provider proved unreachable, so the request's own `finally` still cleans up, and caught where the
+     * provider could not do it, so the request's own `finally` still cleans up, and caught where the
      * request ends to hand [audio] — a copy, since that cleanup deletes the recording — to [account].
      */
     private class FallbackHandOver(
@@ -5795,19 +6284,55 @@ object DictateController {
         val error: DictateApiException,
     ) : Exception(error.message, error)
 
+    /** A provider a fallback stepped in for, and the answer it gave (#524). */
+    private class RefusedProvider(val account: ProviderAccount, val error: DictateApiException)
+
+    private fun providerName(account: ProviderAccount): String =
+        ProviderListing.displayNameOf(account.providerId, prefs.dictate.providerAccounts.get())
+
+    /**
+     * What to say after a dictation the fallback did, when the provider it stepped in for needs the user (#524): a
+     * rejected key, no credit, a model that is gone. Without it the fallback would hide a broken account for
+     * good, and somebody whose key expired would only wonder why dictation got slower or less accurate. Null
+     * for everything that passes by itself, where the detour icon says enough.
+     *
+     * The dictation is safe in the field, so it is a notice like the one for a failed rewording: themed, no
+     * button, gone after a moment. Not for system voice input, which has no Smartbar to show it on.
+     */
+    private fun fallbackNotice(context: Context, refused: RefusedProvider): UiState.Error? {
+        if (!refused.error.needsUserAction || outputTarget == OutputTarget.RECOGNITION_SERVICE) return null
+        val error = apiError(refused.error, context, canResend = false)
+        val name = providerName(refused.account)
+        return UiState.Error(
+            // "OpenAI switched off gpt-5" already says whose problem it is.
+            message = if (error.message.contains(name)) error.message else {
+                context.getString(R.string.dictate__fallback_notice)
+                    .curlyFormat("provider" to name, "problem" to error.message)
+            },
+            kind = error.kind,
+            detail = error.detail,
+            neutral = true,
+        )
+    }
+
     /**
      * A copy of [audioFile] for the fallback provider to send, keeping its extension (#322: an imported voice
      * note is Ogg, not WAV), or null if it could not be made — then the original error stands.
+     *
+     * Resending a dictation the fallback failed on hands in the copy itself, kept by the resend chip, so there
+     * are two names to alternate between. With one, that resend had no fallback any more.
      */
     private fun fallbackCopyOf(context: Context, audioFile: File): File? {
-        val copy = File(context.cacheDir, "$FALLBACK_AUDIO_BASENAME.${audioFile.extension.ifEmpty { "wav" }}")
-        if (copy == audioFile) return null
+        val extension = audioFile.extension.ifEmpty { "wav" }
+        val copy = listOf(FALLBACK_AUDIO_BASENAME, "${FALLBACK_AUDIO_BASENAME}_again")
+            .map { File(context.cacheDir, "$it.$extension") }
+            .first { it != audioFile }
         return runCatching { audioFile.copyTo(copy, overwrite = true) }.getOrNull()
     }
 
     /**
      * The on-device provider to retry [error] on as an offline fallback (#104), or null when it doesn't
-     * apply: the failure isn't a connectivity one, or no local model is downloaded. Whether the on-device
+     * apply: the failure isn't one it takes over from, or no local model is downloaded. Whether the on-device
      * engine is the fallback at all is the caller's to know ([fallbackIdFor]).
      */
     private fun localFallbackProvider(

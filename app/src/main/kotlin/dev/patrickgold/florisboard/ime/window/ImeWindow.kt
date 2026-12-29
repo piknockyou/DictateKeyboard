@@ -40,9 +40,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -67,6 +65,7 @@ import dev.patrickgold.florisboard.dictate.gif.GifPanel
 import dev.patrickgold.florisboard.dictate.scan.ScanPanel
 import dev.patrickgold.florisboard.dictate.sticker.StickerPanel
 import dev.patrickgold.florisboard.dictate.ui.DictateHistoryLayout
+import dev.patrickgold.florisboard.dictate.ui.DictateHoldOverlay
 import dev.patrickgold.florisboard.dictate.ui.DictateInputLayout
 import dev.patrickgold.florisboard.dictate.ui.LegacyDictateLayout
 import dev.patrickgold.florisboard.dictate.ui.LegacyLayoutState
@@ -75,6 +74,7 @@ import dev.patrickgold.florisboard.ime.ImeUiMode
 import dev.patrickgold.florisboard.ime.clipboard.ClipboardInputLayout
 import dev.patrickgold.florisboard.ime.editor.EditingPanel
 import dev.patrickgold.florisboard.ime.input.LocalInputFeedbackController
+import dev.patrickgold.florisboard.ime.keyboard.PanelEntrance
 import dev.patrickgold.florisboard.ime.keyboard.ProvideKeyboardRowBaseHeight
 import dev.patrickgold.florisboard.ime.media.MediaInputLayout
 import dev.patrickgold.florisboard.ime.sheet.BottomSheetWindow
@@ -137,6 +137,7 @@ fun ImeRootWindow() {
     ) {
         DevtoolsOverlay()
         ImeWindow()
+        DictateHoldOverlay()
         BottomSheetWindow()
         ImeSystemUi()
         ImeWindowBlur()
@@ -161,6 +162,8 @@ fun BoxScope.ImeWindow() {
 
     val windowSpec by windowController.activeWindowSpec.collectAsState()
     val windowConfig by windowController.activeWindowConfig.collectAsState()
+
+    val isBackdropBlurred by windowController.isBackdropBlurred.collectAsState()
 
     val attributes = remember(windowConfig.mode) {
         mapOf(
@@ -193,6 +196,10 @@ fun BoxScope.ImeWindow() {
         supportsBackgroundImage = true,
         allowClip = false,
     ) {
+        ImeWindowGlow(
+            style = rememberSnyggThemeQuery(FlorisImeUi.Window.elementName, attributes),
+            isBlurred = isBackdropBlurred,
+        )
         OneHandedPanel()
         ProvideKeyboardRowBaseHeight {
             ImeInnerWindow()
@@ -212,14 +219,15 @@ private fun ImeInnerWindow() {
     val state by keyboardManager.activeState.collectAsState()
     val windowSpec by windowController.activeWindowSpec.collectAsState()
     // Classic keyboard-less dictation layout (issue #125): replaces the typing keyboard in the TEXT
-    // slot when enabled. In SWIPE mode a horizontal swipe flips to the modern keyboard and back.
+    // slot when enabled. In SWIPE mode a horizontal swipe flips to the modern keyboard and back, and so do
+    // the switch key there and the Smartbar action here.
     val legacyLayout by prefs.dictate.legacyLayout.collectAsState()
-    var showModernKeyboard by remember { mutableStateOf(false) }
+    val showsKeyboard by LegacyLayoutState.showsKeyboard.collectAsState()
     // Snap back to the legacy home view whenever the layout leaves the plain typing keyboard (e.g. the
     // emoji/clipboard/dictate panels open), so returning to TEXT lands on the dictation UI again.
     LaunchedEffect(state.imeUiMode, legacyLayout) {
         if (state.imeUiMode != ImeUiMode.TEXT || legacyLayout != DictateLegacyLayout.SWIPE) {
-            showModernKeyboard = false
+            LegacyLayoutState.showsKeyboard.value = false
         }
     }
 
@@ -257,10 +265,10 @@ private fun ImeInnerWindow() {
                     legacyLayout == DictateLegacyLayout.LOCKED ->
                         ProvideActualLayoutDirection { LegacyDictateLayout() }
                     // Swipe mode, on the dictation home: swipe left/right reveals the modern keyboard.
-                    legacyLayout == DictateLegacyLayout.SWIPE && !showModernKeyboard ->
+                    legacyLayout == DictateLegacyLayout.SWIPE && !showsKeyboard ->
                         ProvideActualLayoutDirection {
                             LegacyDictateLayout(
-                                modifier = Modifier.legacySwipeToggle { showModernKeyboard = true },
+                                modifier = Modifier.legacySwipeToggle { LegacyLayoutState.showsKeyboard.value = true },
                             )
                         }
                     // Swipe mode, showing the modern keyboard: a horizontal swipe anywhere returns to the
@@ -271,40 +279,48 @@ private fun ImeInnerWindow() {
                     // Glide typing is suppressed only while this exact branch is composed – a
                     // DisposableEffect flips it back on the way out, so it can never get stuck off on the
                     // normal keyboard.
-                    legacyLayout == DictateLegacyLayout.SWIPE && showModernKeyboard -> {
+                    legacyLayout == DictateLegacyLayout.SWIPE && showsKeyboard -> {
                         DisposableEffect(Unit) {
                             LegacyLayoutState.suppressGlide.value = true
                             onDispose { LegacyLayoutState.suppressGlide.value = false }
                         }
                         Column(
-                            modifier = Modifier.legacySwipeToggle { showModernKeyboard = false },
+                            modifier = Modifier.legacySwipeToggle { LegacyLayoutState.showsKeyboard.value = false },
                         ) {
                             TextInputLayout(
                                 keyboardModifier = Modifier.legacySwipeToggle(intercept = true) {
-                                    showModernKeyboard = false
+                                    LegacyLayoutState.showsKeyboard.value = false
                                 },
                             )
                         }
                     }
                     else -> TextInputLayout()
                 }
-                ImeUiMode.MEDIA -> ProvideActualLayoutDirection { MediaInputLayout() }
-                ImeUiMode.CLIPBOARD -> ProvideActualLayoutDirection { ClipboardInputLayout() }
-                ImeUiMode.DICTATE -> ProvideActualLayoutDirection { DictateInputLayout() }
-                ImeUiMode.HISTORY -> ProvideActualLayoutDirection { DictateHistoryLayout() }
-                ImeUiMode.GIF -> ProvideActualLayoutDirection { GifPanel() }
-                ImeUiMode.STICKER -> ProvideActualLayoutDirection { StickerPanel() }
+                ImeUiMode.MEDIA -> PanelSlot { MediaInputLayout() }
+                ImeUiMode.CLIPBOARD -> PanelSlot { ClipboardInputLayout() }
+                ImeUiMode.DICTATE -> PanelSlot { DictateInputLayout() }
+                ImeUiMode.HISTORY -> PanelSlot { DictateHistoryLayout() }
+                ImeUiMode.GIF -> PanelSlot { GifPanel() }
+                ImeUiMode.STICKER -> PanelSlot { StickerPanel() }
                 // The cursor pad keeps the *actual* layout direction like every other panel: its arrows
                 // are auto-mirrored icons, so a right-to-left script gets a pad that points the way its
                 // text runs (issue #386).
-                ImeUiMode.EDITING -> ProvideActualLayoutDirection { EditingPanel() }
+                ImeUiMode.EDITING -> PanelSlot { EditingPanel() }
                 // The scan panel shows a photograph, and a photograph has no reading direction to
                 // mirror — the actual one keeps the header's back arrow pointing the way out.
-                ImeUiMode.SCAN -> ProvideActualLayoutDirection { ScanPanel() }
+                ImeUiMode.SCAN -> PanelSlot { ScanPanel() }
             }
             ImeSystemUiFloating()
         }
         ImeWindowResizeHandlesFixed()
+    }
+}
+
+/** A panel in the place of the keys: in the layout direction of the app's language, and coming up over them. */
+@Composable
+private fun PanelSlot(content: @Composable () -> Unit) {
+    ProvideActualLayoutDirection {
+        PanelEntrance(content)
     }
 }
 
