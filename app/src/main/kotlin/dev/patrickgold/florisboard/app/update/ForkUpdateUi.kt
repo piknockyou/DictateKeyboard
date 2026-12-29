@@ -23,6 +23,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
@@ -41,7 +43,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.patrickgold.florisboard.R
+import dev.patrickgold.florisboard.app.settings.search.settingsSearchAnchor
+import dev.patrickgold.jetpref.datastore.ui.Preference
 import kotlinx.coroutines.launch
+import org.florisboard.lib.android.stringRes
 import org.florisboard.lib.compose.stringRes
 
 /**
@@ -138,6 +143,119 @@ fun ForkUpdateHost() {
             onDontRemind = {
                 ForkUpdateChecker.markStuckSkipped(context, current.upstreamVersionName)
                 stuckOffer = null
+            },
+        )
+    }
+}
+
+/**
+ * Manual check row for Settings › About: ignores the 48-hour automatic gate, and a user
+ * who explicitly asks is shown even a version they previously chose not to be asked about.
+ * Kept in this fork-owned file so the upstream About screen carries only the import and
+ * this one call.
+ */
+@Composable
+fun ForkUpdateAboutSection() {
+    // Fork builds only: manual check ignores the 48-hour automatic gate, and a user who
+    // explicitly asks is shown even a version they previously chose not to be asked about.
+    var forkUpdateSummary by remember { mutableStateOf("") }
+    var forkUpdateOffer by remember { mutableStateOf<ForkUpdateChecker.CheckResult.Offer?>(null) }
+    var forkUpdateStuckOffer by remember { mutableStateOf<ForkUpdateChecker.CheckResult.Stuck?>(null) }
+    var forkUpdateBusy by remember { mutableStateOf(false) }
+    var forkUpdateCanInstall by remember { mutableStateOf(ForkUpdateChecker.hasInstallPermission(context)) }
+    var forkUpdateProgress by remember { mutableStateOf<Float?>(null) }
+    val forkUpdateScope = rememberCoroutineScope()
+    val forkUpdateLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(forkUpdateLifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                forkUpdateCanInstall = ForkUpdateChecker.hasInstallPermission(context)
+            }
+        }
+        forkUpdateLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { forkUpdateLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    Preference(
+        icon = Icons.Default.Refresh,
+        modifier = Modifier.settingsSearchAnchor("fork_update__check__title"),
+        title = stringRes(R.string.fork_update__check__title),
+        summary = forkUpdateSummary.ifEmpty { stringRes(R.string.fork_update__summary_idle) },
+        onClick = {
+            if (!forkUpdateBusy) {
+                forkUpdateBusy = true
+                forkUpdateSummary = context.stringRes(R.string.fork_update__summary_checking)
+                forkUpdateScope.launch {
+                    when (val result = ForkUpdateChecker.check(context, force = true)) {
+                        is ForkUpdateChecker.CheckResult.Offer -> forkUpdateOffer = result
+                        is ForkUpdateChecker.CheckResult.Stuck -> {
+                            forkUpdateStuckOffer = result
+                            forkUpdateSummary = context.stringRes(
+                                R.string.fork_update__summary_stuck,
+                                "version" to result.upstreamVersionName,
+                            )
+                        }
+                        ForkUpdateChecker.CheckResult.UpToDate ->
+                            forkUpdateSummary = context.stringRes(R.string.fork_update__summary_up_to_date)
+                        else ->
+                            forkUpdateSummary = context.stringRes(R.string.fork_update__summary_failed)
+                    }
+                    forkUpdateBusy = false
+                }
+            }
+        },
+    )
+    forkUpdateOffer?.let { current ->
+        ForkUpdateDialog(
+            release = current.release,
+            busy = forkUpdateBusy,
+            progress = forkUpdateProgress,
+            installReady = forkUpdateCanInstall,
+            onUpdate = {
+                if (!ForkUpdateChecker.hasInstallPermission(context)) {
+                    // Permission first, before any download: the dialog stays open
+                    // behind the system setting; returning users tap Install directly.
+                    forkUpdateSummary =
+                        context.stringRes(R.string.fork_update__summary_permission)
+                    ForkUpdateChecker.openInstallPermissionSettings(context)
+                } else {
+                    forkUpdateBusy = true
+                    forkUpdateProgress = null
+                    forkUpdateScope.launch {
+                        try {
+                            val apkFile = ForkUpdateChecker.downloadApk(context, current.release) { fraction ->
+                                forkUpdateProgress = fraction
+                            }
+                            ForkUpdateChecker.installDownloadedApk(context, apkFile)
+                            forkUpdateOffer = null
+                        } catch (e: Exception) {
+                            forkUpdateSummary =
+                                context.stringRes(R.string.fork_update__summary_failed)
+                        }
+                        forkUpdateBusy = false
+                        forkUpdateProgress = null
+                    }
+                }
+            },
+            onLater = { forkUpdateOffer = null },
+            onSkip = {
+                ForkUpdateChecker.markSkipped(context, current.release.versionCode)
+                forkUpdateOffer = null
+            },
+        )
+    }
+    forkUpdateStuckOffer?.let { current ->
+        ForkUpdateStuckDialog(
+            upstreamVersionName = current.upstreamVersionName,
+            onOpenGitHub = {
+                context.startActivity(
+                    Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/piknockyou/DictateKeyboard/actions")),
+                )
+                forkUpdateStuckOffer = null
+            },
+            onLater = { forkUpdateStuckOffer = null },
+            onDontRemind = {
+                ForkUpdateChecker.markStuckSkipped(context, current.upstreamVersionName)
+                forkUpdateStuckOffer = null
             },
         )
     }
