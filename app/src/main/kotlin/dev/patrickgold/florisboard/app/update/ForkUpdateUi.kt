@@ -156,6 +156,7 @@ fun ForkUpdateHost() {
  */
 @Composable
 fun ForkUpdateAboutSection() {
+    val context = LocalContext.current
     // Fork builds only: manual check ignores the 48-hour automatic gate, and a user who
     // explicitly asks is shown even a version they previously chose not to be asked about.
     var forkUpdateSummary by remember { mutableStateOf("") }
